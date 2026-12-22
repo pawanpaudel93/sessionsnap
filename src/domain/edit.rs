@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::agents::{Resume, find_session, flags_problem, problem, resume_status};
 use crate::domain::capture;
 use crate::domain::known::{KnownSessions, Launch, UNKNOWN_FLAGS};
-use crate::domain::model::{SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref};
+use crate::domain::model::{
+    SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref, unique_name,
+};
 use crate::error::{Exit, failure};
 use crate::ports::{AgentCatalog, OpenState, Snapshots};
 
@@ -192,7 +194,18 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
                 .ok_or_else(|| failure(Exit::TerminalUnreachable, "adding an open workspace needs cmux's state"))?;
             let (mut captured, notes) =
                 capture::capture(open, ctx.agents, std::slice::from_ref(w)).map_err(|e| open.unread_too(e))?;
-            add_workspace(ws, captured.remove(0))?;
+            let mut new = captured.remove(0);
+            // tmux: a session is told by its server too, and numbered beside a namesake.
+            if let Some(current) = open.servers.current.as_deref() {
+                if let Some(i) = capture::same(ws, &new, Some(current)) {
+                    new.name = ws[i].name.clone();
+                } else {
+                    let mut used = ws.iter().map(|w| w.name.clone()).collect();
+                    let name = unique_name(new.session_name(), &mut used);
+                    capture::name_as(&mut new, name);
+                }
+            }
+            add_workspace(ws, new)?;
             return Ok(notes);
         }
         Op::WsFrom { from, ws: w } => {

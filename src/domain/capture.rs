@@ -124,7 +124,7 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
 /// The saved workspace that `captured` is, read again: the same name on the same tmux server. A
 /// session's own name decides, as tmux tells `Main` and `main` apart; one saved without its server
 /// may have been numbered for that ("main (2)"), and is found by that name first.
-fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) -> Option<usize> {
+pub fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) -> Option<usize> {
     let find = |is: &dyn Fn(&Workspace) -> bool| {
         let id = captured.cmux_workspace_id.as_deref();
         // By its ID too: 0.2.1 may have saved it from inside a server that isn't the current one now.
@@ -159,7 +159,7 @@ pub fn merge(base: &[Workspace], captured: Vec<Workspace>, current: Option<&str>
 }
 
 /// Names `ws` in the snapshot, keeping its tmux session's name when that differs.
-fn name_as(ws: &mut Workspace, name: String) {
+pub fn name_as(ws: &mut Workspace, name: String) {
     let session = std::mem::replace(&mut ws.name, name);
     let session = ws.tmux_name.take().unwrap_or(session);
     ws.tmux_name = (ws.tmux_socket.is_some() && session != ws.name).then_some(session);
@@ -213,6 +213,29 @@ pub fn keep_unread(
     (workspaces, names)
 }
 
+/// Gives sessions on servers whose processes can't be seen (`Servers::unseen`) the agents they had in
+/// `previous`, each in a tab of its folder, the one where it was first: saving them as plain shells
+/// would lose agents that may well run. Returns the names of those sessions.
+pub fn keep_unseen(previous: &[Workspace], captured: &mut [Workspace], servers: &Servers) -> Vec<String> {
+    let mut names = vec![];
+    for ws in captured.iter_mut().filter(|w| w.tmux_socket.as_ref().is_some_and(|s| servers.unseen.contains(s))) {
+        let Some(prev) = same(previous, ws, servers.current.as_deref()) else { continue };
+        let mut kept = false;
+        for (i, tab) in previous[prev].tabs.iter().enumerate().filter(|(_, t)| t.session().is_some()) {
+            let free = |t: &Tab| matches!(t, Tab::Terminal { cwd, .. } if cwd == tab.cwd());
+            let at = Some(i).filter(|&i| ws.tabs.get(i).is_some_and(free)).or_else(|| ws.tabs.iter().position(free));
+            if let Some(at) = at {
+                ws.tabs[at] = tab.clone();
+                kept = true;
+            }
+        }
+        if kept {
+            names.push(ws.name.clone());
+        }
+    }
+    names
+}
+
 /// Keeps what the terminal cannot tell us from the same workspace in the previous version
 /// (`same`): its color, its name there, and the command of a terminal tab with the
 /// same folder and title.
@@ -257,6 +280,33 @@ mod tests {
                 open_ws("WB", "Beta", "/w/b", &[]),
             ],
         }
+    }
+
+    #[test]
+    fn agents_of_a_server_whose_processes_are_hidden_stay_as_saved() {
+        let shell = |cwd: &str| Tab::Terminal { title: "sh".into(), cwd: cwd.into(), command: None };
+        let agent = |id: &str, cwd: &str| agent_tab("claude", "t", cwd, id);
+        let on = |name: &str, tabs: Vec<Tab>| Workspace {
+            windows: vec![],
+            name: name.into(),
+            color: None,
+            cwd: "/w".into(),
+            git_branch: None,
+            pinned: false,
+            tmux_socket: Some("/c/s".into()),
+            tmux_name: None,
+            cmux_workspace_id: Some("$0@17.4".into()),
+            tabs,
+        };
+        let had = [on("job", vec![shell("/w"), agent(A, "/w"), agent(B, "/x"), agent(C, "/gone")])];
+        let now = || vec![on("job", vec![shell("/w"), shell("/w"), shell("/y"), shell("/x")]), on("new", vec![])];
+        let mut servers = Servers { unseen: vec!["/c/s".into()], ..Default::default() };
+        let mut hidden = now();
+        assert_eq!(keep_unseen(&had, &mut hidden, &servers), ["job"]);
+        assert_eq!(hidden[0].tabs, [shell("/w"), agent(A, "/w"), shell("/y"), agent(B, "/x")]);
+        servers.unseen.clear();
+        let mut seen = now();
+        assert!(keep_unseen(&had, &mut seen, &servers).is_empty() && seen == now());
     }
 
     #[test]

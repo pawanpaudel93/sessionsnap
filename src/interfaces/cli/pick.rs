@@ -13,7 +13,8 @@ fn read_line() -> Result<String> {
 }
 
 pub fn confirm(question: &str) -> Result<bool> {
-    eprint!("{question} [y/N] ");
+    // It may show a plan, whose names come from a file or a terminal.
+    eprint!("{} [y/N] ", super::human::printable(question));
     io::stderr().flush()?;
     Ok(matches!(read_line()?.to_lowercase().as_str(), "y" | "yes"))
 }

@@ -15,14 +15,12 @@ use crate::domain::model::has_control;
 const MAX_PATH: usize = 103;
 
 /// `socket` with the links in its folder resolved, so one server has one path (macOS's `/tmp` is a
-/// link). When its folder is gone, the links above that one; the path as it is when those are too.
+/// link). Folders that are gone are kept as they are, below the nearest one that is there.
 pub fn resolve(socket: &str) -> String {
     let path = Path::new(socket);
     let resolved = || {
-        let folder = path.parent()?;
-        let real = folder.canonicalize().ok();
-        let real = real.or_else(|| Some(folder.parent()?.canonicalize().ok()?.join(folder.file_name()?)))?;
-        Some(real.join(path.file_name()?).to_str()?.to_string())
+        let there = path.ancestors().skip(1).find(|a| a.exists())?;
+        Some(there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?).to_str()?.to_string())
     };
     resolved().unwrap_or_else(|| socket.to_string())
 }
@@ -264,5 +262,21 @@ mod tests {
         assert_eq!(current_socket(None, "/d"), "/d");
         assert_eq!(current_socket(Some("".into()), "/d"), "/d");
         assert_eq!(current_socket(Some(format!("{}/s,12,0", text(&dir))), "/d"), text(&dir.join("s")));
+    }
+
+    #[test]
+    fn a_socket_keeps_its_path_when_folders_above_it_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(real.join("real/x/y")).unwrap();
+        std::os::unix::fs::symlink(real.join("real"), real.join("link")).unwrap();
+        let socket = real.join("link/x/y/s");
+        let saved = resolve(socket.to_str().unwrap());
+        assert_eq!(saved, real.join("real/x/y/s").to_str().unwrap());
+        std::fs::remove_dir(real.join("real/x/y")).unwrap();
+        assert_eq!(resolve(socket.to_str().unwrap()), saved);
+        std::fs::remove_dir(real.join("real/x")).unwrap();
+        assert_eq!(resolve(socket.to_str().unwrap()), saved);
+        assert_eq!(resolve("rel"), "rel");
     }
 }

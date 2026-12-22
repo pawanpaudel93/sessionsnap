@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
-use super::{Ctx, read_open};
+use super::{Ctx, read_open_with};
 use crate::adapters::agents::Agents;
 use crate::adapters::home_dir;
 use crate::adapters::store::Store;
@@ -48,7 +48,9 @@ pub fn require_terminal(ctx: &Ctx, plan_only: bool) -> Result<()> {
 /// also warns about agents whose program is not on PATH.
 pub fn prepare(ctx: &Ctx, source: PlanSource, plan_only: bool) -> Result<Plan> {
     require_terminal(ctx, plan_only)?;
-    let open = read_open(ctx.terminal.as_ref(), &ctx.agents)?;
+    // A source that can't be read fails in `make_plan`.
+    let saved = source_workspaces(&source, &ctx.store, &ctx.agents).map(|s| s.0).unwrap_or_default();
+    let open = read_open_with(ctx.terminal.as_ref(), &ctx.agents, &saved)?;
     let mut plan = make_plan(source, &ctx.store, &ctx.agents, &open, ctx.terminal.as_ref())?;
     plan.warnings.extend(missing_programs(&plan, &ctx.agents));
     plan.warnings.extend(missing_folders(&plan, ctx.folder_exists));
@@ -174,8 +176,10 @@ fn place(
                 Some(default)
             }
         };
-        if placement.moved.contains(&i) && w.tmux_socket.as_ref().is_some_and(|s| open.servers.unreadable.contains(s)) {
-            placement.held.insert(i, "the default tmux server runs but can't be read");
+        if placement.moved.contains(&i)
+            && let Some(why) = w.tmux_socket.as_ref().and_then(|s| open.servers.not_read_at(s))
+        {
+            placement.held.insert(i, why);
         }
     }
     (placement, lost)
@@ -231,8 +235,8 @@ pub fn apply_plan(
     terminal: &dyn Terminal,
     folder_exists: fn(&str) -> bool,
 ) -> Result<Vec<ApplyStep>> {
-    let open = read_open(terminal, agents)?;
     let (mut saved, picked, _) = source_workspaces(&plan.source, store, agents)?;
+    let open = read_open_with(terminal, agents, &saved)?;
     let (placement, _) = place(&mut saved, &open, terminal);
     let rebuilt = build_actions_picked(&saved, &open, agents, &picked, &placement);
     if rebuilt.actions != plan.actions {

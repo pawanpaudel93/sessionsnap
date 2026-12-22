@@ -80,7 +80,7 @@ pub fn edit(
     }
     let source = Source { kind: "edit".into(), ..Default::default() };
     let lock = lock.ok_or_else(|| anyhow::anyhow!("an edit is saved under its snapshot's lock"))?;
-    let base = Base { lock: &lock, latest: Some(previous.version), previous: Some(&previous) };
+    let base = Base { lock: &lock, latest: Some(previous.version), previous: Some(&previous), on_server: None };
     // What the edit read from cmux is a live launch seen now: every open session's, checked. The
     // record is marked before the version is written.
     let seen = open.as_ref().and_then(|open| {

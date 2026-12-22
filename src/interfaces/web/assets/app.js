@@ -22,7 +22,8 @@ function takeToken() {
 }
 let TOKEN = takeToken();
 const main = document.getElementById("main");
-const state = { view: "list", snapshot: null, tab: "edit", version: null, hours: 24 };
+// `saved`: the last save's warnings (what it left out), shown until another view opens.
+const state = { view: "list", snapshot: null, tab: "edit", version: null, hours: 24, saved: null };
 const pending = new Map(); // snapshot name → unsaved edit ops, as `sessionsnap edit --batch` takes them
 const bases = new Map(); // snapshot name → the version its pending edits were last previewed on
 const rebased = new Set(); // snapshot names whose pending edits were moved onto a newer version
@@ -335,7 +336,7 @@ function runsLabel(t) {
 }
 
 function go(view, extra = {}) {
-  Object.assign(state, { view }, extra);
+  Object.assign(state, { view, saved: null }, extra);
   render();
 }
 
@@ -437,7 +438,7 @@ async function viewList() {
     // The CLI may store it under an existing name that differs only in case.
     const saved = r.result.snapshot;
     toast(r.exit === 3 ? `${saved}: nothing changed since the last version` : `Saved ${saved} v${r.result.version}`);
-    go("snapshot", { snapshot: saved, tab: "edit", version: null });
+    go("snapshot", { snapshot: saved, tab: "edit", version: null, saved: r.result.warnings });
   }, { class: "primary" });
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
   // The file is read here and sent as input: the server never opens a file the page names.
@@ -469,7 +470,8 @@ async function viewList() {
     const first = r.result.firstSave;
     toast(`Saving ${n} every ${r.result.schedule.interval}` +
       (first.reason ? ` (first save skipped: ${first.reason})` : ""));
-    render();
+    if (first.warnings?.length) go("snapshot", { snapshot: n, tab: "edit", version: null, saved: first.warnings });
+    else render();
   }, { title: `Save what is open in ${TERMINAL} now and every interval (launchd on macOS, systemd on Linux)` });
   autoName.addEventListener("keydown", (e) => { if (e.key === "Enter") addAuto.click(); });
   const list = (items) => h("ul", { class: "list" }, items.map((s) => {
@@ -532,6 +534,7 @@ async function viewSnapshot() {
     const r = await sessionsnap(["schedule", "run", name]);
     toast(r.result.skipped ? `Skipped: ${r.result.reason}`
       : r.exit === 3 ? "Nothing changed since the last version." : `Saved v${r.result.version}: ${r.result.message}`);
+    state.saved = r.result.warnings;
     render();
   }, { title: `Save what is open in ${TERMINAL} now, as the schedule does` });
   const exportFile = actionButton("Export", async () => {
@@ -549,6 +552,7 @@ async function viewSnapshot() {
     if (opsOf(name).length) return toast("Save or discard your edits first.", "error");
     const r = await sessionsnap(["save", name]);
     toast(r.exit === 3 ? "Nothing changed since the last version." : `Saved v${r.result.version}: ${r.result.message}`);
+    state.saved = r.result.warnings;
     render();
   }, { title: `Save what is open in ${TERMINAL} now as a new version` });
   const del = h("button", { class: "icon remove", title: "Delete snapshot", "aria-label": "Delete snapshot" }, icon("trash"));
@@ -594,6 +598,7 @@ async function viewSnapshot() {
     h("div", {},
       h("div", { class: "crumb" }, h("button", { class: "link", onclick: () => go("list") }, icon("back"), "Snapshots")),
       h("div", { class: "page-title" }, h("h1", {}, title), rename, h("span", { class: "grow" }), exportFile, update, del)),
+    warningList(state.saved),
     sched ? schedulePanel(sched) : null,
     tabs,
     body);
@@ -691,7 +696,7 @@ async function renderEdit(name) {
       } }, allOpen ? "Collapse all" : "Expand all")),
     h("div", { class: "hint" }, "Double-click a name to rename · drag tabs, or use their buttons, to reorder or move"),
     h("div", { class: "ws-list" }, workspaces.map((w, wi) => editWorkspace(name, w, wi, workspaces.map((x) => x.name)))),
-    addWorkspace(name, new Set(workspaces.map((w) => w.name))),
+    addWorkspace(name, workspaces),
     saveBar(name));
 }
 
@@ -922,7 +927,12 @@ function addTabRow(w) {
 }
 
 // "+ Add workspace": one open in the terminal now, or one copied from another snapshot.
-function addWorkspace(name, have) {
+function addWorkspace(name, workspaces) {
+  const have = new Set(workspaces.map((w) => w.name));
+  // tmux: a session is told by its server and its own name there, not the number it gets here.
+  const session = (w) => JSON.stringify([w.tmuxSocket, w.tmuxName || w.name]);
+  const sessions = new Set(workspaces.filter((w) => w.tmuxSocket).map(session));
+  const has = (w) => (w.tmuxSocket && sessions.size ? sessions.has(session(w)) : have.has(w.name));
   const wrap = h("div", {});
   const closed = () => h("button", { class: "add-ws", onclick: () => wrap.replaceChildren(panel()) }, icon("plus"), "Add workspace");
   const panel = () => {
@@ -932,7 +942,7 @@ function addWorkspace(name, have) {
         const r = await sessionsnap(["open"], undefined, wanted);
         if (!r) return null;
         const found = r.result.workspaces
-          .filter((w) => !have.has(w.name))
+          .filter((w) => !has(w))
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
           .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
         // A tmux server that can't be read: what it has is missing here.

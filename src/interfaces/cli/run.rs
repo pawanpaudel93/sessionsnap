@@ -285,6 +285,9 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
             if let Some(socket) = &w.tmux_socket {
                 row["tmuxSocket"] = json!(socket);
             }
+            if let Some(name) = &w.tmux_name {
+                row["tmuxName"] = json!(name);
+            }
             row
         })
         .collect();
@@ -451,13 +454,14 @@ fn schedule(ctx: &Ctx, command: ScheduleCommand) -> Result<Outcome> {
             let (s, first) = app::schedule::add(ctx, &name, &interval, keep)?;
             let every = format_interval(s.interval);
             let (first_json, first_text) = match first {
-                Ok(Commit::Saved { version, .. }) => (
-                    json!({"saved": true, "version": version.version}),
+                Ok(Commit::Saved { version, warnings, .. }) => (
+                    json!({"saved": true, "version": version.version, "warnings": warnings}),
                     format!(
-                        "saved v{} ({}, {})",
+                        "saved v{} ({}, {}){}",
                         version.version,
                         human::count(version.workspaces.len(), "workspace"),
-                        human::count(tab_count(&version.workspaces), "tab")
+                        human::count(tab_count(&version.workspaces), "tab"),
+                        warnings.iter().map(|w| format!("\n  ! {w}")).collect::<String>()
                     ),
                 ),
                 Ok(Commit::Unchanged { version, .. }) => {
@@ -785,6 +789,8 @@ fn recent(
         if wants_plan {
             let mut out = plan_then_apply(ctx, app::restore::sessions_source(&list), plan_only)?;
             out.text = text;
+            // The plan has them in its JSON.
+            out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
             return Ok(out);
         }
         return Ok(noted(Outcome::ok(json!({"sessions": []}), text)).with_exit(Exit::NothingToDo));

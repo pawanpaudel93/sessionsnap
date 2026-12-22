@@ -243,7 +243,8 @@ is gone, or another user owns or could replace it (a tmux client gives the serve
 whole environment, so sessionsnap never connects to one that isn't yours). A server that runs but
 can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
 again: it may still be open there. So does what was saved from other servers when they can't be
-looked for. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
+looked for. A server in a container that shares its socket with this machine is read too, but not which
+agents run in it: its tabs are saved as plain ones, with a warning, or keep the agents already saved. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
 still called `main` on its server, unless it has to open on the default one. To save only some
 sessions, name them with `save -w`; to read only the server plain `tmux` uses, set
 `SESSIONSNAP_TMUX_SERVERS=current`: a restore then doesn't open what was saved from another server

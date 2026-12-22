@@ -320,6 +320,16 @@ mod tests {
     }
 
     #[test]
+    fn a_session_running_on_a_server_that_was_not_read_is_not_taken_twice() {
+        let mut open = state(vec![tab("a", "/w", &[(5, &["claude"])])]);
+        let there = tab("x", "/w", &[(5, &["claude", "--resume", A])]).processes;
+        open.servers.processes = there;
+        identify(&mut open, &agents(vec![history(&[(A, "/w", 2)])]), now());
+        assert_eq!(agent(&open, 0), None, "it is the other's");
+        assert_eq!(open.servers.sessions, [SessionRef::new("claude", A)].into());
+    }
+
+    #[test]
     fn several_unnamed_sessions_in_one_folder_are_not_guessed() {
         let mut open = state(vec![tab("a", "/w", &[(20, &["claude"])]), tab("b", "/w", &[(20, &["claude"])])]);
         identify(&mut open, &agents(vec![history(&[(A, "/w", 2), (B, "/w", 3)])]), now());

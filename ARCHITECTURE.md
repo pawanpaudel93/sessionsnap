@@ -16,7 +16,7 @@ domain/       pure logic        model (snapshot format), capture, flags, diff, e
      │  depends only on
 ports.rs      interfaces        Terminal, SessionHistory, AgentCatalog, Snapshots, Releases, Scheduler
      ▲  implemented by
-adapters/     the outside       terminal/{cmux,tmux,procs}, agents/{registry,claude,codex,pi}, store/fs,
+adapters/     the outside       terminal/{cmux,tmux,procs,sockets}, agents/{registry,claude,codex,pi}, store/fs,
                                 releases, scheduler/{launchd,systemd}, process (runs programs)
 ```
 
@@ -45,6 +45,9 @@ The web UI speaks the CLI's command protocol on purpose (`POST /api/run` runs an
   tmux runs one server per socket: `procs` finds the sockets of all of them, `sockets` checks that one
   is safe to connect to (every path from the process table or a snapshot goes through it), and a
   workspace carries its server's as `tmux_socket`. `Terminal::reopen_on` says where a saved one goes now.
+  `read_open_state_at` also asks the servers of saved workspaces that the search may miss. A server that
+  runs but wasn't read is in `OpenState::servers`, and `domain/servers.rs` decides which saved
+  workspaces may still be open on it: restore leaves those closed, save keeps them.
 - **`SessionHistory`**: one agent's session history: `find`, `title_for`, `scan` (recent sessions).
   Each adapter decides which of its sessions are *recoverable* (interactive, not scripted). An agent
   that hides its launch flags from the terminal (Pi renames its process) keeps its own record of

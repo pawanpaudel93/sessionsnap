@@ -185,6 +185,8 @@ pub struct FakeTerminal {
     pub log: Rc<RefCell<Vec<String>>>,
     /// Every tab opened, with its command.
     pub launched: Rc<RefCell<Vec<LaunchTab>>>,
+    /// The saved tmux sockets each read was told of.
+    pub asked: Rc<RefCell<Vec<Vec<String>>>>,
     pub running: Rc<Cell<bool>>,
     /// The terminal it stands for: "cmux" by default.
     pub name: Rc<Cell<&'static str>>,
@@ -196,6 +198,7 @@ impl Default for FakeTerminal {
             state: Rc::new(RefCell::new(OpenState { live: true, ..Default::default() })),
             log: Default::default(),
             launched: Default::default(),
+            asked: Default::default(),
             running: Rc::new(Cell::new(true)),
             name: Rc::new(Cell::new("cmux")),
         }
@@ -281,6 +284,11 @@ impl Terminal for FakeTerminal {
 
     fn read_open_state(&self) -> anyhow::Result<OpenState> {
         Ok(self.state.borrow().clone())
+    }
+
+    fn read_open_state_at(&self, sockets: &[String]) -> anyhow::Result<OpenState> {
+        self.asked.borrow_mut().push(sockets.to_vec());
+        self.read_open_state()
     }
 
     /// As tmux: a server in `/tmp/gone` can't be used.

@@ -246,6 +246,8 @@ pub fn build_actions_picked(
             continue;
         }
         let live = match_workspace(ws, open, placement.moved.contains(&wi));
+        let unseen = live.and_then(|w| w.tmux_socket.as_ref()).is_some_and(|s| open.servers.unseen.contains(s));
+        let mut hidden = false;
         let mut pending: Vec<(Tab, bool)> = vec![];
         for (ti, tab) in ws.tabs.iter().enumerate() {
             let is_picked = picked.contains(&(wi, ti));
@@ -264,6 +266,11 @@ pub fn build_actions_picked(
             };
             if open_sessions.contains(&s) {
                 b.skipped.push(format!("{label}: already open"));
+                continue;
+            }
+            if unseen && !is_picked {
+                b.skipped.push(format!("{label}: it may run there already"));
+                hidden = true;
                 continue;
             }
             if planned.contains(&s) {
@@ -290,6 +297,13 @@ pub fn build_actions_picked(
                     pending.push((shell(), is_picked));
                 }
             }
+        }
+        if hidden {
+            b.held = true;
+            b.warnings.push(format!(
+                "{}: it is open, but what runs in it can't be seen, so its agents are not added again (pick a tab to add it)",
+                ws.name
+            ));
         }
         if pending.is_empty() {
             continue;
@@ -349,20 +363,23 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
 fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
     let name = |w: &'a OpenWorkspace| w.tmux_name.as_deref().unwrap_or(&w.name);
-    // Two servers started in one second number their sessions alike: an ID that isn't the saved one
-    // whole needs the name too.
+    // Two servers started in one second number their sessions alike: an ID needs the name too when it
+    // isn't the saved one whole, or is on another socket.
     let by_id = live.iter().copied().find(|w| {
-        ws.is_same_id(Some(&w.id)) && (ws.cmux_workspace_id.as_ref() == Some(&w.id) || name(w) == ws.session_name())
+        let whole = ws.cmux_workspace_id.as_ref() == Some(&w.id) && ws.tmux_socket == w.tmux_socket;
+        ws.is_same_id(Some(&w.id)) && (whole || name(w) == ws.session_name())
     });
     if by_id.is_some() {
         return by_id;
     }
+    // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
+    let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
     let sessions: HashSet<SessionRef> = ws.tabs.iter().filter_map(Tab::session).collect();
     let best = live
         .iter()
         .copied()
         // On its own server: an agent of it that was resumed elsewhere doesn't take the rest there.
-        .filter(|w| ws.tmux_socket.is_none() || w.tmux_socket == ws.tmux_socket)
+        .filter(|w| w.tmux_socket.as_ref() == server)
         .map(|w| {
             let shared = w.tabs.iter().filter(|t| t.session().is_some_and(|s| sessions.contains(&s))).count();
             (w, shared)
@@ -375,8 +392,6 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Opti
     if moved && !sessions.is_empty() {
         return None;
     }
-    // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
-    let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
     let here = || live.iter().copied().filter(|w| w.tmux_socket.as_ref() == server);
     here()
         .find(|w| name(w) == ws.session_name())

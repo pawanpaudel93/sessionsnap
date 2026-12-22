@@ -79,7 +79,11 @@ pub fn parse_tmux_pids(text: &str, uid: u32) -> Vec<u32> {
             let (owner, name) = rest.trim_start().split_once(char::is_whitespace)?;
             // A leading `-`: started as a login shell (a terminal's own command).
             let name = name.trim().rsplit('/').next()?.trim_start_matches('-');
-            (owner.parse() == Ok(uid) && (name == "tmux" || name.starts_with("tmux:"))).then(|| pid.parse().ok())?
+            // `tmux`, `tmux: server`, or a build kept beside it (`tmux-3.5a`, `tmux3.5a: server`).
+            let rest = name.strip_prefix("tmux")?;
+            let version = rest.strip_prefix('-').unwrap_or(rest).starts_with(|c: char| c.is_ascii_digit());
+            (owner.parse() == Ok(uid) && (rest.is_empty() || rest.starts_with(':') || version))
+                .then(|| pid.parse().ok())?
         })
         .collect()
 }
@@ -344,8 +348,9 @@ mod tests {
     #[test]
     fn finds_this_users_tmux_processes() {
         let ps = "  10   501 tmux\n 11 501 tmux: server\n 12 501 /opt/home brew/bin/tmux\n 13 0 tmux\n\
-                  14 501 tmuxinator\n 15 501 -zsh\n bad\n 16 501 -tmux\n";
-        assert_eq!(parse_tmux_pids(ps, 501), [10, 11, 12, 16]);
+                  14 501 tmuxinator\n 15 501 -zsh\n bad\n 16 501 -tmux\n\
+                  17 501 tmux-3.5a: serv\n 18 501 /opt/tmux3.4\n 19 501 tmux-mem-cpu\n";
+        assert_eq!(parse_tmux_pids(ps, 501), [10, 11, 12, 16, 17, 18]);
     }
 
     #[test]

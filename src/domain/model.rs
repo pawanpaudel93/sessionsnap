@@ -261,14 +261,22 @@ pub fn other_server(socket: Option<&str>) -> Option<&str> {
     })
 }
 
-/// `new` only adds the tmux servers `old` was saved without (by 0.2.1 or older): not a change.
-pub fn only_adds_servers(old: &[Workspace], new: &[Workspace]) -> bool {
-    old.len() == new.len()
-        && old.iter().zip(new).all(|(o, n)| {
-            let id = if o.is_same_id(n.cmux_workspace_id.as_deref()) { &o.cmux_workspace_id } else { &None };
-            let without = || Workspace { tmux_socket: None, cmux_workspace_id: id.clone(), ..n.clone() };
-            o == n || (o.tmux_socket.is_none() && *o == without())
-        })
+/// `new` only adds what 0.2.1 and older didn't save of the same tmux sessions, on the server that
+/// `old` is taken to be on (`current`): not a change.
+pub fn only_adds_servers(old: &[Workspace], new: &[Workspace], current: &str) -> bool {
+    let same = |o: &Workspace, n: &Workspace| {
+        o.tmux_socket.is_none()
+            && n.tmux_socket.as_deref() == Some(current)
+            && o.is_same_id(n.cmux_workspace_id.as_deref())
+            && *o
+                == Workspace {
+                    tmux_socket: None,
+                    tmux_name: None,
+                    cmux_workspace_id: o.cmux_workspace_id.clone(),
+                    ..n.clone()
+                }
+    };
+    old.len() == new.len() && old.iter().zip(new).all(|(o, n)| o == n || same(o, n))
 }
 
 /// Non-empty and unique (case-insensitive) among `used`, which it joins: "workspace", "Alpha",
@@ -572,12 +580,20 @@ mod tests {
             cmux_workspace_id: Some(id.into()),
             tabs: vec![],
         };
-        let only_adds = |old: Workspace, new: Workspace| only_adds_servers(&[old], &[new]);
+        let only_adds = |old: Workspace, new: Workspace| only_adds_servers(&[old], &[new], "/a/s");
         assert!(only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@17")));
         assert!(only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@17.60")), "the server's process, new too");
         assert!(!only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@18")), "another session");
         assert!(!only_adds(ws(None, "$0@1"), ws(Some("/a/s"), "$0@17.60")), "not that ID");
         assert!(!only_adds(ws(Some("/a/s"), "$0@17"), ws(Some("/b/s"), "$0@17")), "it moved");
-        assert!(!only_adds_servers(&[ws(None, "$0@17")], &[]));
+        assert!(!only_adds(ws(None, "$0@17"), ws(Some("/b/s"), "$0@17.60")), "not the one it counted as on");
+        assert!(!only_adds_servers(&[ws(None, "$0@17")], &[], "/a/s"));
+        let mut numbered = ws(Some("/a/s"), "$0@17");
+        numbered.tmux_name = Some("Job".into());
+        assert!(only_adds(ws(None, "$0@17"), numbered), "its session's own name, new too");
+        // An import has no ID yet, and cmux no server: a save records what it finds.
+        let mut import = ws(None, "x");
+        import.cmux_workspace_id = None;
+        assert!(!only_adds(import.clone(), ws(Some("/a/s"), "$0@17")) && !only_adds(import, ws(None, "WA")));
     }
 }
