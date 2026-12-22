@@ -745,14 +745,24 @@ fn sessions(
     agent: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Outcome> {
-    let (list, open) = app::sessions::list(ctx, search, cwd, days, agent)?;
+    let (list, open, not_read) = app::sessions::list(ctx, search, cwd, days, agent)?;
     let total = list.len();
     let list = &list[..limit.unwrap_or(total).min(total)];
     let rows: Vec<Value> = list
         .iter()
         .map(|s| json!({"session": session_json(s), "open": open.contains(&SessionRef::new(&s.agent, &s.session_id))}))
         .collect();
-    Ok(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(list, &open)))
+    let out = Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(list, &open));
+    Ok(with_unread(out, &not_read))
+}
+
+/// `out`, a list of sessions, with what could not be read: one of them may be open there.
+fn with_unread(mut out: Outcome, not_read: &[String]) -> Outcome {
+    if !not_read.is_empty() {
+        out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
+        out.json["warnings"] = json!(not_read);
+    }
+    out
 }
 
 /// A session as `sessions` and `recent` print it.
@@ -777,14 +787,7 @@ fn recent(
         app::restore::require_terminal(ctx, plan_only)?;
     }
     let (list, open, not_read) = app::sessions::recent(ctx, hours, agent)?;
-    // Sessions on a server that can't be read may be listed here though they run.
-    let noted = |mut out: Outcome| {
-        if !not_read.is_empty() {
-            out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
-            out.json["warnings"] = json!(not_read);
-        }
-        out
-    };
+    let noted = |out| with_unread(out, &not_read);
     if list.is_empty() {
         let text = format!("No agent sessions from the last {hours}h are missing from {}.", ctx.terminal.name());
         // A plan was asked for: the same empty plan as `restore --plan` gives.

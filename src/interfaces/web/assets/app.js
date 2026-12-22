@@ -932,7 +932,9 @@ function addWorkspace(name, workspaces) {
   // tmux: a session is told by its server and its own name there, not the number it gets here.
   const session = (w) => JSON.stringify([w.tmuxSocket, w.tmuxName || w.name]);
   const sessions = new Set(workspaces.filter((w) => w.tmuxSocket).map(session));
-  const has = (w) => (w.tmuxSocket && sessions.size ? sessions.has(session(w)) : have.has(w.name));
+  // Saved without a server (0.2.1 or older): by its name.
+  const older = new Set(workspaces.filter((w) => !w.tmuxSocket).map((w) => w.name));
+  const has = (w) => older.has(w.name) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
   const wrap = h("div", {});
   const closed = () => h("button", { class: "add-ws", onclick: () => wrap.replaceChildren(panel()) }, icon("plus"), "Add workspace");
   const panel = () => {

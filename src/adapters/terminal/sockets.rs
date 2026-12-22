@@ -12,6 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use super::procs::{self, Status};
 use crate::adapters::{getuid, writable};
 use crate::domain::model::has_control;
 
@@ -109,57 +111,139 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
 /// Who answers at `socket`. Connecting gives a server nothing until something is sent, and the
 /// kernel says which process it is.
 fn answers(socket: &Path) -> At {
+    let here = |server: UnixStream| peer(&server).is_none_or(|pid| pid != 0 && outside_containers(pid));
+    told(connect(socket).map(|answer| answer.map(here).map_err(|e| e.kind())))
+}
+
+/// What a connection's `answer` says: whether who answered is here, or why no one did; None when
+/// that took too long.
+fn told(answer: Option<Result<bool, ErrorKind>>) -> At {
+    match answer {
+        Some(Ok(true)) => At::Server,
+        Some(Ok(false)) => At::Unread(IN_CONTAINER),
+        Some(Err(ErrorKind::NotFound | ErrorKind::ConnectionRefused)) => At::Socket,
+        Some(Err(_)) => At::Unread("its socket can't be connected to"),
+        None => At::Unread("it runs, but doesn't answer"),
+    }
+}
+
+/// Connects to `socket`; None when that takes too long.
+fn connect(socket: &Path) -> Option<std::io::Result<UnixStream>> {
     let (tell, told) = std::sync::mpsc::channel();
     let path = socket.to_path_buf();
     // On the side: this waits for as long as a stopped server's queue is full.
     std::thread::spawn(move || tell.send(UnixStream::connect(path)));
-    match told.recv_timeout(ANSWER_TIMEOUT) {
-        Ok(Ok(server)) if on_this_machine(&server) => At::Server,
-        Ok(Ok(_)) => At::Unread(IN_CONTAINER),
-        Ok(Err(e)) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => At::Socket,
-        Ok(Err(_)) => At::Unread("its socket can't be connected to"),
-        Err(_) => At::Unread("it runs, but doesn't answer"),
-    }
+    told.recv_timeout(ANSWER_TIMEOUT).ok()
 }
 
-/// The server at `socket` runs in a container this process isn't in, or this one does and it doesn't.
-pub fn elsewhere(socket: &str) -> bool {
-    answers(Path::new(socket)) == At::Unread(IN_CONTAINER)
-}
-
-/// The process at the other end is outside any container (or sandbox) that this one isn't in too.
+/// The process that listens at the other end: 0 for one that can't be seen from here, or when the
+/// kernel doesn't say.
 #[cfg(target_os = "linux")]
-fn on_this_machine(server: &UnixStream) -> bool {
+fn peer(server: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     const SOL_SOCKET: i32 = 1;
     const SO_PEERCRED: i32 = 17;
     unsafe extern "C" {
         fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, len: *mut u32) -> i32;
     }
-    // `struct ucred`: pid, uid, gid. The pid is 0 for a process that can't be seen from here.
+    // `struct ucred`: pid, uid, gid.
     let mut peer = [0u32; 3];
     let mut len = 12;
     // SAFETY: the kernel writes at most `len` bytes into `peer`, which is that long.
     let ok = unsafe { getsockopt(server.as_raw_fd(), SOL_SOCKET, SO_PEERCRED, peer.as_mut_ptr().cast(), &mut len) };
-    ok == 0 && peer[0] != 0 && same_view(peer[0])
+    Some(if ok == 0 && len == 12 { peer[0] } else { 0 })
 }
 
 /// macOS runs containers in a virtual machine, whose sockets can't be connected to from here.
 #[cfg(not(target_os = "linux"))]
-fn on_this_machine(_server: &UnixStream) -> bool {
+fn peer(_server: &UnixStream) -> Option<u32> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn outside_containers(_pid: u32) -> bool {
     true
 }
 
-/// Process `pid` has this one's processes, users and root folder: a container or a sandbox has its
-/// own of at least one. A service with only a `/tmp` of its own shares them. What can't be read isn't
-/// taken for the same.
+/// Process `pid` is in no container (or sandbox) that this one isn't in too. What can't be told is
+/// not taken for that.
 #[cfg(target_os = "linux")]
-fn same_view(pid: u32) -> bool {
-    let link = |pid: &str, what: &str| std::fs::read_link(format!("/proc/{pid}/ns/{what}")).ok();
-    let root = |pid: &str| std::fs::metadata(format!("/proc/{pid}/root/")).ok().map(|m| (m.dev(), m.ino()));
-    let pid = pid.to_string();
-    let same = |what| link("self", what).is_some_and(|own| link(&pid, what) == Some(own));
-    same("pid") && same("user") && root("self").is_some_and(|own| root(&pid) == Some(own))
+fn outside_containers(pid: u32) -> bool {
+    let Ok(own) = view("self") else { return false };
+    match view(&pid.to_string()) {
+        Ok(its) => its == own,
+        // One with rights this process lacks: go by what every user can see.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            Seen::of("self").zip(Seen::of(&pid.to_string())).is_some_and(|(own, its)| its.is_like(&own))
+        }
+        Err(_) => false,
+    }
+}
+
+/// The processes, users and root folder a process has: a container or a sandbox has its own of at
+/// least one. A service with only a `/tmp` of its own shares them.
+#[cfg(target_os = "linux")]
+#[derive(PartialEq)]
+struct View {
+    pids: Option<PathBuf>,
+    users: Option<PathBuf>,
+    root: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+fn view(pid: &str) -> std::io::Result<View> {
+    // Not there on a kernel without them: then there is one for all.
+    let kind = |what: &str| match std::fs::read_link(format!("/proc/{pid}/ns/{what}")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        link => link.map(Some),
+    };
+    let root = std::fs::metadata(format!("/proc/{pid}/root/"))?;
+    Ok(View { pids: kind("pid")?, users: kind("user")?, root: (root.dev(), root.ino()) })
+}
+
+/// What any user can see of a process that tells a container or a sandbox.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Seen {
+    status: Status,
+    /// How the users in it map to those outside; None on a kernel without that.
+    users: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Seen {
+    fn of(pid: &str) -> Option<Seen> {
+        let status = procs::status(if pid == "self" { std::process::id() } else { pid.parse().ok()? })?;
+        Some(Seen { status, users: std::fs::read_to_string(format!("/proc/{pid}/uid_map")).ok() })
+    }
+
+    /// A process of this user or root (systemd listens for what it starts), as deep as `own`, with
+    /// the same users and limits.
+    fn is_like(&self, own: &Seen) -> bool {
+        let (its, mine) = (&self.status, &own.status);
+        [mine.uid, 0].contains(&its.uid)
+            && (its.depth, &its.limits, &self.users) == (mine.depth, &mine.limits, &own.users)
+    }
+}
+
+/// The server at `socket`, which says it is process `pid`, is in a container this process isn't in,
+/// or this one is and it isn't: here, `pid` is another process or none. Then this is the process ID
+/// it has here, 0 when it can't be seen. A sandbox that shares its processes doesn't matter for that.
+#[cfg(target_os = "linux")]
+pub fn elsewhere(socket: &str, pid: &str) -> Option<u32> {
+    let status = |pid: u32| procs::status(pid);
+    let own = status(std::process::id())?;
+    // Who listens may be another process (systemd), or gone since.
+    let listener = connect(Path::new(socket)).and_then(Result::ok).and_then(|server| peer(&server));
+    let apart = listener.is_some_and(|l| l == 0 || status(l).is_some_and(|s| s.depth != own.depth));
+    let is_it = |s: Status| s.uid == own.uid && !s.ended && s.depth == own.depth;
+    let here = !apart && pid.parse().ok().and_then(status).is_some_and(is_it);
+    (!here).then_some(listener.unwrap_or(0))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn elsewhere(_socket: &str, _pid: &str) -> Option<u32> {
+    None
 }
 
 /// Whether what is at a socket's path, owned by `owner`, is `me`'s own socket. Not even root's is
@@ -337,18 +421,70 @@ mod tests {
         let socket = dir.join("s");
         let server = UnixListener::bind(&socket).unwrap();
         assert_eq!(check(text(&socket)), Ok(At::Server), "this process");
-        assert!(!elsewhere(text(&socket)));
         drop(server);
-        assert_eq!(check(text(&socket)), Ok(At::Socket));
+        // A program another test starts may hold it for a moment.
+        let mut at = check(text(&socket));
+        for _ in 0..200 {
+            if at == Ok(At::Socket) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            at = check(text(&socket));
+        }
+        assert_eq!(at, Ok(At::Socket));
         assert_eq!(answers(&dir.join("none")), At::Socket);
+    }
+
+    #[test]
+    fn only_a_server_that_is_here_is_connected_to() {
+        assert_eq!(told(Some(Ok(true))), At::Server);
+        assert_eq!(told(Some(Err(ErrorKind::ConnectionRefused))), At::Socket);
+        for answer in [Some(Ok(false)), Some(Err(ErrorKind::PermissionDenied)), None] {
+            assert!(matches!(told(answer), At::Unread(_)), "{answer:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_process_that_cannot_be_looked_at_is_not_on_this_machine() {
-        assert!(same_view(std::process::id()));
-        assert!(!same_view(0), "in a container that this one can't see into");
-        assert!(!same_view(u32::MAX), "gone");
+    fn a_process_that_is_gone_is_not_on_this_machine() {
+        assert!(outside_containers(std::process::id()));
+        assert!(!outside_containers(u32::MAX));
+        let (_dir, dir) = folder();
+        let _server = UnixListener::bind(dir.join("s")).unwrap();
+        let server = connect(&dir.join("s")).unwrap().unwrap();
+        assert_eq!(peer(&server), Some(std::process::id()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_with_more_rights_is_told_by_what_all_can_see() {
+        let own = Seen::of("self").unwrap();
+        let its = |change: fn(&mut Seen)| {
+            let mut its = own.clone();
+            change(&mut its);
+            its.is_like(&own)
+        };
+        assert!(its(|_| {}));
+        assert!(its(|s| s.status.uid = 0), "systemd's");
+        assert!(!its(|s| s.status.uid = u32::MAX), "another user's");
+        assert!(!its(|s| s.status.depth += 1), "in a container");
+        assert!(!its(|s| s.status.limits[0].push('1')), "in a sandbox");
+        assert!(!its(|s| s.status.limits[1].push('1')), "in a sandbox");
+        assert!(!its(|s| s.users = Some("0 1000 1".into())), "with users of its own");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_whose_process_is_not_here_is_elsewhere() {
+        let (_dir, dir) = folder();
+        let socket = dir.join("s");
+        let _server = UnixListener::bind(&socket).unwrap();
+        let own = std::process::id();
+        assert_eq!(elsewhere(text(&socket), &own.to_string()), None, "whatever its program is called");
+        assert_eq!(elsewhere(text(&dir.join("gone")), &own.to_string()), None);
+        for pid in ["4294967295", "", "x"] {
+            assert_eq!(elsewhere(text(&socket), pid), Some(own), "{pid:?}");
+        }
     }
 
     #[test]

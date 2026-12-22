@@ -245,7 +245,9 @@ can't be read is named in a warning. What was saved from it stays in the snapsho
 again: it may still be open there. So does what was saved from other servers when they can't be
 looked for. A server in a container (or sandbox) that shares its socket with this machine is not read
 either, so that what runs there can't get your environment: run sessionsnap in that container to save its
-sessions. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
+sessions. Only the one plain `tmux` reaches is read wherever it runs, as `tmux ls` would; which agents run
+there can't be seen from outside, so a save keeps the ones it has and a restore doesn't add them again.
+Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
 still called `main` on its server, unless it has to open on the default one. To save only some
 sessions, name them with `save -w`; to read only the server plain `tmux` uses, set
 `SESSIONSNAP_TMUX_SERVERS=current`: a restore then doesn't open what was saved from another server
@@ -447,7 +449,9 @@ Snapshots are user-editable files whose contents end up as commands in a shell, 
 - A tmux server gets the whole environment of what connects to it, so sessionsnap connects only to a
   socket that you own, in folders that only you, root or their group can change (or sticky ones, like
   `/tmp`), and never to one named in a snapshot without that check. On Linux it also asks the kernel who
-  answers there, and doesn't connect tmux to a server in another container or sandbox.
+  answers there, and doesn't connect tmux to a server in another container or sandbox, unless it is the
+  one plain `tmux` reaches. Reading a server on another socket hands it nothing secret; only opening a
+  session there gives it your environment, which tmux makes the session with.
 - Environment variables from cmux's state are never stored. Of an agent's flags, only those on its
   allow-list are saved; every other known flag (`--append-system-prompt`, `-c mcp_servers…`, …) is
   left out, and `save` names what it left out. A flag sessionsnap doesn't know (`--api-key`,

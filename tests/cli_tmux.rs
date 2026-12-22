@@ -466,6 +466,11 @@ fn an_agent_running_on_a_server_that_was_not_read_is_open() {
     let listed = env.run(&["sessions", "--json"]).unwrap().json["sessions"].clone();
     let open: Vec<_> = listed.as_array().unwrap().iter().filter(|s| s["open"] == true).collect();
     assert_eq!((open.len(), &open[0]["session"]["sessionId"]), (1, &A.into()));
+    let warning = sessionsnap::ports::OpenWarning { workspace: None, message: "left out a server".into() };
+    env.fake.state.borrow_mut().warnings = vec![warning];
+    let o = env.run(&["sessions"]).unwrap();
+    assert_eq!(o.json["warnings"], serde_json::json!(["left out a server"]));
+    assert!(o.text.ends_with("\n! left out a server"), "{}", o.text);
 }
 
 #[test]

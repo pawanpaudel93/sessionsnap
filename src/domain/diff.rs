@@ -49,11 +49,10 @@ pub fn diff(a: &[Workspace], b: &[Workspace]) -> Vec<Change> {
     let names = |ws: &[Workspace]| ws.iter().map(|w| w.name.to_lowercase()).collect::<HashSet<_>>();
     let nb = names(b);
     // Unmatched old workspaces by cmux ID, so an unmatched new one with the same ID is a rename.
-    let gone: HashMap<&str, &Workspace> = a
-        .iter()
-        .filter(|w| !nb.contains(&w.name.to_lowercase()))
-        .filter_map(|w| Some((w.cmux_workspace_id.as_deref()?, w)))
-        .collect();
+    let gone = |w: &Workspace| {
+        let mut unmatched = a.iter().filter(|o| !nb.contains(&o.name.to_lowercase()));
+        unmatched.find(|o| o.is_same_id(w.cmux_workspace_id.as_deref()))
+    };
     // New workspace name → its old self.
     let mut old: HashMap<String, &Workspace> = HashMap::new();
     let mut out = vec![];
@@ -61,9 +60,7 @@ pub fn diff(a: &[Workspace], b: &[Workspace]) -> Vec<Change> {
         let key = w.name.to_lowercase();
         if let Some(o) = a.iter().find(|o| o.name.to_lowercase() == key) {
             old.insert(key, o);
-        } else if let Some(o) =
-            w.cmux_workspace_id.as_deref().and_then(|id| gone.get(id).copied()).or_else(|| same_tabs(w, a, &nb, &old))
-        {
+        } else if let Some(o) = gone(w).or_else(|| same_tabs(w, a, &nb, &old)) {
             out.push(Change::WorkspaceRenamed { from: o.name.clone(), to: w.name.clone() });
             old.insert(key, o);
         } else {
@@ -230,6 +227,13 @@ mod tests {
             ]
         );
         assert_eq!(summary(&c), "1 workspace renamed, 1 workspace changed");
+        // 0.2.1 saved the ID of a tmux server on another socket without its process.
+        a[0].cmux_workspace_id = Some("$0@7".into());
+        b[0].cmux_workspace_id = Some("$0@7.90".into());
+        b[0].tmux_socket = Some("/run/s".into());
+        b[0].tabs.clear();
+        assert!(summary(&diff(&a, &b)).starts_with("1 workspace renamed"));
+        b[0].tabs.clone_from(&a[0].tabs);
         // Without a cmux ID (tmux), the same tabs make it a rename.
         let (mut a2, mut b2) = (a.clone(), b.clone());
         a2[0].cmux_workspace_id = None;

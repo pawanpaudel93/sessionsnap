@@ -16,8 +16,8 @@ All notable changes to sessionsnap are listed here. The format follows
   isn't the usual one. Snapshots saved before this restore as they did.
 - tmux: sessions with the same name on two servers are told apart: the second is `main (2)`, and is
   restored on its server as `main`.
-- tmux: a server in a container that shares its socket with this machine is named in a warning but never
-  connected to, since tmux would hand it your environment.
+- tmux: a server in a container that shares its socket with this machine is named in a warning but not
+  connected to, since tmux would hand it your environment. Only the one plain `tmux` reaches still is.
 - tmux: when which agents run can't be seen (`ps` fails, or sessionsnap runs in a container and tmux
   outside it), a save keeps those already saved, and a restore doesn't add them again.
 - `SESSIONSNAP_TMUX_SERVERS=current` reads only the server plain `tmux` uses, as before.
@@ -26,7 +26,8 @@ All notable changes to sessionsnap are listed here. The format follows
 
 - tmux: an agent session open on another tmux server counts as open, so `recent` no longer lists it
   and a restore no longer resumes it a second time. One on a server that runs but can't be read
-  isn't resumed either; the plan names the server, and `open`, `save` and `recent` warn about it.
+  isn't resumed either; the plan names the server, and `open`, `save`, `recent` and `sessions` warn
+  about it.
 - tmux: an agent that tmux runs directly (`tmux new-session 'claude …'`), with no shell, is found.
 - Web UI: saving, updating and starting an automatic snapshot show what was left out, as the CLI does.
 - The question before a restore shows control characters in a workspace's or tab's name as text.

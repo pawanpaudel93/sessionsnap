@@ -28,7 +28,8 @@ pub struct Server {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Found {
     pub servers: Vec<Server>,
-    /// Processes of servers whose sockets can't be read (a setgid tmux).
+    /// Processes of servers whose sockets can't be told: Linux shows them only of a process with no
+    /// more rights than this one (a setgid tmux has more, and so has one started by a desktop login).
     pub hidden: Vec<u32>,
 }
 
@@ -101,7 +102,7 @@ fn is_tmux(name: &str) -> bool {
 fn tmux_processes<R: Runner>(_runner: &R, uid: u32) -> Result<Vec<(u32, u32)>> {
     let table = std::fs::read_dir("/proc").map_err(|e| anyhow::anyhow!("can't read /proc: {e}"))?;
     let pids = table.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok());
-    let tmux = |pid| status(pid).filter(|s| s.uid == uid && is_tmux(&s.name)).map(|s| (pid, s.ppid));
+    let tmux = |pid| status(pid).filter(|s| s.is_tmux_of(uid)).map(|s| (pid, s.ppid));
     Ok(pids.filter_map(tmux).collect())
 }
 
@@ -117,20 +118,32 @@ fn tmux_processes<R: Runner>(runner: &R, uid: u32) -> Result<Vec<(u32, u32)>> {
     Ok(parse_tmux(&out.stdout, uid))
 }
 
-/// What `/proc/<pid>/status` says of a process.
+/// What `/proc/<pid>/status`, which every user can read, says of a process.
 #[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq)]
-struct Status {
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Status {
     name: String,
+    /// Ended, and waiting for its parent to see it.
+    pub(super) ended: bool,
     ppid: u32,
     /// The user it acts as.
-    uid: u32,
+    pub(super) uid: u32,
     /// How many levels of containers it is in, seen from here.
-    depth: usize,
+    pub(super) depth: usize,
+    /// Whether it can gain rights, and the kind of filter on its system calls: a sandbox sets both.
+    pub(super) limits: [String; 2],
 }
 
 #[cfg(target_os = "linux")]
-fn status(pid: u32) -> Option<Status> {
+impl Status {
+    /// A tmux server (or client) that `uid` runs.
+    pub(super) fn is_tmux_of(&self, uid: u32) -> bool {
+        self.uid == uid && !self.ended && is_tmux(&self.name)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn status(pid: u32) -> Option<Status> {
     parse_status(&String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/status")).ok()?))
 }
 
@@ -139,9 +152,11 @@ fn parse_status(text: &str) -> Option<Status> {
     let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')).map(str::trim);
     Some(Status {
         name: field("Name")?.to_string(),
+        ended: field("State")?.starts_with(['Z', 'X']),
         ppid: field("PPid")?.parse().ok()?,
         uid: field("Uid")?.split_whitespace().nth(1)?.parse().ok()?,
         depth: field("NSpid").map_or(1, |pids| pids.split_whitespace().count()),
+        limits: ["NoNewPrivs", "Seccomp"].map(|name| field(name).unwrap_or_default().to_string()),
     })
 }
 
@@ -173,13 +188,16 @@ fn absolute(socket: &str, folder: impl FnOnce() -> Option<PathBuf>) -> Option<St
 fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Found> {
     let (mut servers, mut hidden) = (vec![], vec![]);
     for &pid in pids {
-        let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        let fds = match open_files(pid) {
             Ok(fds) => fds,
             // A server (a client's name is `tmux: client`) that isn't in a container.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 let here = status(std::process::id()).map(|s| s.depth);
                 if status(pid).is_some_and(|s| s.name.contains(": s") && Some(s.depth) == here) {
-                    hidden.push(pid);
+                    match named(pid) {
+                        found if found.is_empty() => hidden.push(pid),
+                        found => servers.extend(found),
+                    }
                 }
                 continue;
             }
@@ -188,20 +206,69 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Found> {
         // Every program's socket is listed, and a path is any bytes.
         let Ok(table) = std::fs::read(format!("/proc/{pid}/net/unix")) else { continue };
         let table = String::from_utf8_lossy(&table);
-        let held: Vec<String> = fds
-            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str().map(str::to_string))
-            .filter_map(|link| Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_string()))
-            .collect();
+        let held: Vec<&str> =
+            fds.iter().filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')).collect();
         let folder = || std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(undeleted);
         servers.extend(
             parse_proc_net_unix(&table)
                 .into_iter()
-                .filter(|(inode, _)| held.contains(inode))
+                .filter(|(inode, _)| held.contains(&inode.as_str()))
                 .filter_map(|(_, path)| Some(Server { pid, socket: absolute(&path, folder)? }))
                 .filter(|s| same_files(pid) || same_file(s)),
         );
     }
     Ok(Found { servers, hidden })
+}
+
+/// What `pid` has open; an error when that can't be read.
+#[cfg(target_os = "linux")]
+fn open_files(pid: u32) -> std::io::Result<Vec<PathBuf>> {
+    let mut links = vec![];
+    for fd in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        match std::fs::read_link(fd?.path()) {
+            // The list can be read when what is in it can't.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
+            // Closed since.
+            Err(_) => {}
+            Ok(link) => links.push(link),
+        }
+    }
+    Ok(links)
+}
+
+/// The sockets server `pid` may be on by its command line: those of that name that are there and
+/// listened on. Which one is its own, tmux says when it is asked.
+#[cfg(target_os = "linux")]
+fn named(pid: u32) -> Vec<Server> {
+    let argv = argv_of(pid).unwrap_or_default();
+    let table = std::fs::read("/proc/self/net/unix").unwrap_or_default();
+    let listed = parse_proc_net_unix(&String::from_utf8_lossy(&table));
+    let mut paths: Vec<String> = listed.into_iter().map(|(_, path)| path).collect();
+    paths.retain(|path| is_named(path, &argv, crate::adapters::getuid()) && Path::new(path).exists());
+    paths.into_iter().map(|socket| Server { pid, socket }).collect()
+}
+
+/// tmux run as `argv` by user `uid` uses the socket `path`: the one after `-S`, or in some
+/// `tmux-<uid>` folder the one after `-L`, or `default`.
+#[cfg(target_os = "linux")]
+fn is_named(path: &str, argv: &[String], uid: u32) -> bool {
+    let (mut given, mut name) = (None, "default");
+    let mut args = argv.iter().skip(1).map(String::as_str);
+    while let Some(flags) = args.next().and_then(|a| a.strip_prefix('-')) {
+        // Flags in one word, up to one that takes a value: the rest of the word, or the next.
+        if let Some(at) = flags.find(['c', 'f', 'L', 'S', 'T']) {
+            let value = Some(&flags[at + 1..]).filter(|v| !v.is_empty()).or_else(|| args.next());
+            match (&flags[at..=at], value) {
+                ("S", value) => given = value,
+                ("L", Some(value)) => name = value,
+                _ => {}
+            }
+        }
+    }
+    match given {
+        Some(socket) => path == socket,
+        None => path.ends_with(&format!("/tmux-{uid}/{name}")),
+    }
 }
 
 /// The folder of a `/proc/<pid>/cwd` link, which gets " (deleted)" after it once the folder is gone.
@@ -507,13 +574,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reads_what_a_process_is_from_its_status() {
-        let text = "Name:\ttmux: server\nUmask:\t0022\nPPid:\t1\nUid:\t0\t501\t0\t0\nNSpid:\t70\t4\n";
-        let want = Status { name: "tmux: server".into(), ppid: 1, uid: 501, depth: 2 };
-        assert_eq!(parse_status(text), Some(want));
+        let text = "Name:\ttmux: server\nUmask:\t0022\nState:\tS (sleeping)\nPPid:\t1\nUid:\t0\t501\t0\t0\nNSpid:\t70\t4\nNoNewPrivs:\t0\nSeccomp:\t2\n";
+        let want = Status {
+            name: "tmux: server".into(),
+            ended: false,
+            ppid: 1,
+            uid: 501,
+            depth: 2,
+            limits: ["0".into(), "2".into()],
+        };
+        assert_eq!(parse_status(text), Some(want.clone()));
+        assert!(want.is_tmux_of(501) && !want.is_tmux_of(0));
+        let ended = parse_status(&text.replace("S (sleeping)", "Z (zombie)")).unwrap();
+        assert!(!ended.is_tmux_of(501), "ended, and not seen by its parent yet");
         assert_eq!(parse_status("Name:\tx\n"), None);
         assert_eq!(status(std::process::id()).unwrap().uid, crate::adapters::getuid());
         let tmux = tmux_processes(&crate::adapters::process::ProcessRunner, crate::adapters::getuid()).unwrap();
         assert!(tmux.iter().all(|&(pid, _)| pid != std::process::id()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_servers_command_line_names_its_socket() {
+        let is = |path: &str, args: &str| {
+            is_named(path, &args.split_whitespace().map(String::from).collect::<Vec<_>>(), 501)
+        };
+        for args in ["tmux -S /p/s new -d", "tmux -S/p/s", "tmux -2uS /p/s -L x", "tmux -f /c -L y -S /p/s"] {
+            assert!(is("/p/s", args) && !is("/p/x", args) && !is("/tmp/tmux-501/default", args), "{args}");
+        }
+        for args in ["tmux", "tmux new -s a -L b", "tmux -f -Lx new", "tmux -c -S new", "-tmux"] {
+            assert!(is("/tmp/tmux-501/default", args) && is("/r/tmux-501/default", args), "{args}");
+            assert!(!is("/tmp/tmux-502/default", args) && !is("/tmp/tmux-501/b", args), "{args}");
+        }
+        assert!(is("/tmp/tmux-501/x", "tmux -L x new") && is("/tmp/tmux-501/x", "tmux -uLx"));
+        assert!(!is("/tmp/tmux-501/default", "tmux -L x new"));
     }
 
     #[test]

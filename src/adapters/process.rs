@@ -27,12 +27,22 @@ pub trait Runner {
         self.run(program, args)
     }
 
+    /// Like `run_timeout`, for a program that needs nothing of this process's environment and could
+    /// hand it on: it gets only the variables in `BARE_ENV`.
+    fn run_bare(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output> {
+        self.run_timeout(program, args, timeout)
+    }
+
     /// Like `run`, with `input` on the program's stdin: for text that must stay off command lines.
     /// Fakes that never get input keep this default, which refuses.
     fn run_input(&self, program: &str, _args: &[String], _input: &str) -> Result<Output> {
         anyhow::bail!("running {program} with input is not supported here")
     }
 }
+
+/// What `run_bare` leaves of the environment: enough to find and start a program (or a wrapper of
+/// it), and nothing secret.
+const BARE_ENV: [&str; 7] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH"];
 
 pub struct ProcessRunner;
 
@@ -65,52 +75,62 @@ impl Runner for ProcessRunner {
     }
 
     fn run_timeout(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output> {
+        run_within(Command::new(program), args, timeout)
+    }
+
+    fn run_bare(&self, program: &str, args: &[String], timeout: Duration) -> Result<Output> {
         let mut command = Command::new(program);
-        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        // Its own process group, so a timeout stops whatever it started too.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = command.spawn().with_context(|| format!("running {program}"))?;
-        let group = child.id();
-        // Both pipes are read on threads that hand over what they read, so a full pipe never
-        // blocks the program, and a pipe a child of it keeps open never blocks this.
-        let reader = |pipe: Option<Box<dyn Read + Send>>| {
-            let (send, receive) = mpsc::channel();
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_string(&mut text);
-                }
-                let _ = send.send(text);
-            });
-            receive
-        };
-        let stdout = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        let stderr = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        let deadline = Instant::now() + timeout;
-        let first = args.first().map_or("", String::as_str);
-        let late = |child: &mut std::process::Child| {
-            stop_group(group);
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::anyhow!("`{program} {first}` did not answer within {}s and was stopped", timeout.as_secs_f32())
-        };
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+        command.env_clear().envs(BARE_ENV.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        run_within(command, args, timeout)
+    }
+}
+
+/// Runs `command` with `args`, stopped after `timeout`.
+fn run_within(mut command: Command, args: &[String], timeout: Duration) -> Result<Output> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group, so a timeout stops whatever it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().with_context(|| format!("running {program}"))?;
+    let group = child.id();
+    // Both pipes are read on threads that hand over what they read, so a full pipe never
+    // blocks the program, and a pipe a child of it keeps open never blocks this.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
             }
-            if Instant::now() >= deadline {
-                return Err(late(&mut child));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let read =
-            |pipe: &mpsc::Receiver<String>| pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        match (read(&stdout), read(&stderr)) {
-            (Ok(stdout), Ok(stderr)) => Ok(Output { success: status.success(), stdout, stderr }),
-            // Exited, but something it started still holds its output open.
-            _ => Err(late(&mut child)),
+            let _ = send.send(text);
+        });
+        receive
+    };
+    let stdout = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let first = args.first().map_or("", String::as_str);
+    let late = |child: &mut std::process::Child| {
+        stop_group(group);
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::anyhow!("`{program} {first}` did not answer within {}s and was stopped", timeout.as_secs_f32())
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
+        if Instant::now() >= deadline {
+            return Err(late(&mut child));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let read = |pipe: &mpsc::Receiver<String>| pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    match (read(&stdout), read(&stderr)) {
+        (Ok(stdout), Ok(stderr)) => Ok(Output { success: status.success(), stdout, stderr }),
+        // Exited, but something it started still holds its output open.
+        _ => Err(late(&mut child)),
     }
 }
 
@@ -125,6 +145,15 @@ fn stop_group(group: u32) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_program_gets_nothing_of_the_environment_but_what_it_needs() {
+        let env = ProcessRunner.run_bare("env", &[], Duration::from_secs(15)).unwrap().stdout;
+        assert!(env.contains("PATH="));
+        // cargo gives the tests many.
+        let extra = |l: &&str| l.split_once('=').is_some_and(|(name, _)| !BARE_ENV.contains(&name));
+        assert_eq!(env.lines().find(extra), None);
+    }
 
     /// A program that exits but leaves a child holding its output open: the wait for that output
     /// is bounded too, and the child is stopped.

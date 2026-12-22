@@ -198,10 +198,11 @@ pub trait Terminal {
         let _ = sockets;
         self.read_open_state()
     }
-    /// Where a workspace saved from the tmux server at `socket` reopens.
+    /// The path of the tmux socket `socket` now, with the links in its folder resolved.
     fn real_socket(&self, socket: &str) -> String {
         socket.to_string()
     }
+    /// Where a workspace saved from the tmux server at `socket` reopens.
     fn reopen_on(&self, socket: &str) -> Reopen {
         let _ = socket;
         Reopen::Anywhere
