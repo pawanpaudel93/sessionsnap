@@ -144,6 +144,9 @@ impl Terminal for Detected {
             }
         })
     }
+    fn real_socket(&self, socket: &str) -> String {
+        self.get().real_socket(socket)
+    }
     fn reopen_on(&self, socket: &str) -> crate::ports::Reopen {
         self.get().reopen_on(socket)
     }
@@ -227,6 +230,14 @@ pub fn load_normalized(
 /// processes (tmux) has its agents found in them (`domain::running`).
 pub fn read_open(terminal: &dyn Terminal, agents: &Agents) -> anyhow::Result<OpenState> {
     read_open_with(terminal, agents, &[])
+}
+
+/// Gives `saved` workspaces their tmux sockets' paths as they are now, which is how open ones have
+/// them: a folder may have become a link since.
+pub fn real_sockets(terminal: &dyn Terminal, saved: &mut [crate::domain::model::Workspace]) {
+    for socket in saved.iter_mut().filter_map(|w| w.tmux_socket.as_mut()) {
+        *socket = terminal.real_socket(socket);
+    }
 }
 
 /// `read_open`, for comparing with `saved`: their tmux servers are asked even when the search for

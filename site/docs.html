@@ -303,7 +303,8 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               server; when its socket can't be used (its folder is gone, or another user could change
               it), the plan says why and the session opens on the default server. A server that runs
               but can't be read is named in a warning, and what was saved from it stays in the
-              snapshot and is not opened again. Sessions with one name on two servers are saved as
+              snapshot and is not opened again; one in a container never is read from outside it. Sessions
+              with one name on two servers are saved as
               <code translate="no">main</code> and <code translate="no">main (2)</code>.
               <code translate="no">SESSIONSNAP_TMUX_SERVERS=current</code> reads only the server plain
               <code translate="no">tmux</code> uses.

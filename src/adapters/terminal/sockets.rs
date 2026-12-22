@@ -1,24 +1,34 @@
 //! Which tmux sockets are safe to use. A tmux client hands its whole environment to the server it
 //! connects to, and types this user's commands there, so connecting to another user's server is
 //! already a compromise. tmux checks its own folder (`tmux-<uid>`); a path from the process table
-//! or a snapshot is checked here first.
+//! or a snapshot is checked here first. So is who answers there: a container that shares a folder
+//! could answer in it, and is not to have what this user's shell knows.
 
 use std::ffi::OsString;
 use std::fs::Metadata;
+use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::adapters::{getuid, writable};
 use crate::domain::model::has_control;
 
 /// The longest path a socket address holds, on macOS (Linux: 107).
 const MAX_PATH: usize = 103;
+/// Longest wait for a server to take a connection: the kernel does it at once, even for a stopped one.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+const IN_CONTAINER: &str =
+    "it is in another container or sandbox than sessionsnap, and connecting would hand it your environment";
 
 /// `socket` with the links in its folder resolved, so one server has one path (macOS's `/tmp` is a
 /// link). Folders that are gone are kept as they are, below the nearest one that is there.
 pub fn resolve(socket: &str) -> String {
     let path = Path::new(socket);
+    // A relative one stays: `check` refuses it.
     let resolved = || {
+        path.is_absolute().then_some(())?;
         let there = path.ancestors().skip(1).find(|a| a.exists())?;
         Some(there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?).to_str()?.to_string())
     };
@@ -44,8 +54,12 @@ pub fn current_socket(tmux: Option<String>, default: &str) -> String {
 /// What is at a socket path that is safe to use.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum At {
-    /// This user's socket.
+    /// This user's server, on this machine.
+    Server,
+    /// This user's socket, with no server on it now.
     Socket,
+    /// A server that is not connected to, and why.
+    Unread(&'static str),
     /// Nothing, in a folder where a server can be started.
     Nothing,
     /// Not even its folder: tmux's own `tmux-<uid>`, which a reboot removes from `/tmp`.
@@ -62,8 +76,11 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
     if !socket.starts_with('/') || has_control(socket) {
         return Err("its tmux socket is not a plain absolute path".into());
     }
-    // Used by the resolved path only: a link could be pointed elsewhere after this.
+    // Only a resolved path is used: a link could be pointed elsewhere after this.
     let resolved = resolve(socket);
+    if resolved != socket {
+        return Err("a folder of its tmux socket is a link now".into());
+    }
     let path = Path::new(&resolved);
     let (Some(folder), Some(_)) = (path.parent(), path.file_name()) else {
         return Err("its tmux socket is not a plain absolute path".into());
@@ -81,11 +98,68 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
     trusted(folder, me)?;
     match std::fs::symlink_metadata(path) {
         Ok(m) => {
-            usable(m.file_type().is_socket(), m.uid(), me).map(|()| At::Socket).map_err(|e| format!("{resolved} {e}"))
+            usable(m.file_type().is_socket(), m.uid(), me).map_err(|e| format!("{resolved} {e}"))?;
+            Ok(answers(path))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => can_write(folder).map(|()| At::Nothing),
+        Err(e) if e.kind() == ErrorKind::NotFound => can_write(folder).map(|()| At::Nothing),
         Err(e) => Err(format!("can't look at the tmux socket {resolved}: {e}")),
     }
+}
+
+/// Who answers at `socket`. Connecting gives a server nothing until something is sent, and the
+/// kernel says which process it is.
+fn answers(socket: &Path) -> At {
+    let (tell, told) = std::sync::mpsc::channel();
+    let path = socket.to_path_buf();
+    // On the side: this waits for as long as a stopped server's queue is full.
+    std::thread::spawn(move || tell.send(UnixStream::connect(path)));
+    match told.recv_timeout(ANSWER_TIMEOUT) {
+        Ok(Ok(server)) if on_this_machine(&server) => At::Server,
+        Ok(Ok(_)) => At::Unread(IN_CONTAINER),
+        Ok(Err(e)) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => At::Socket,
+        Ok(Err(_)) => At::Unread("its socket can't be connected to"),
+        Err(_) => At::Unread("it runs, but doesn't answer"),
+    }
+}
+
+/// The server at `socket` runs in a container this process isn't in, or this one does and it doesn't.
+pub fn elsewhere(socket: &str) -> bool {
+    answers(Path::new(socket)) == At::Unread(IN_CONTAINER)
+}
+
+/// The process at the other end is outside any container (or sandbox) that this one isn't in too.
+#[cfg(target_os = "linux")]
+fn on_this_machine(server: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    unsafe extern "C" {
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, len: *mut u32) -> i32;
+    }
+    // `struct ucred`: pid, uid, gid. The pid is 0 for a process that can't be seen from here.
+    let mut peer = [0u32; 3];
+    let mut len = 12;
+    // SAFETY: the kernel writes at most `len` bytes into `peer`, which is that long.
+    let ok = unsafe { getsockopt(server.as_raw_fd(), SOL_SOCKET, SO_PEERCRED, peer.as_mut_ptr().cast(), &mut len) };
+    ok == 0 && peer[0] != 0 && same_view(peer[0])
+}
+
+/// macOS runs containers in a virtual machine, whose sockets can't be connected to from here.
+#[cfg(not(target_os = "linux"))]
+fn on_this_machine(_server: &UnixStream) -> bool {
+    true
+}
+
+/// Process `pid` has this one's processes, users and root folder: a container or a sandbox has its
+/// own of at least one. A service with only a `/tmp` of its own shares them. What can't be read isn't
+/// taken for the same.
+#[cfg(target_os = "linux")]
+fn same_view(pid: u32) -> bool {
+    let link = |pid: &str, what: &str| std::fs::read_link(format!("/proc/{pid}/ns/{what}")).ok();
+    let root = |pid: &str| std::fs::metadata(format!("/proc/{pid}/root/")).ok().map(|m| (m.dev(), m.ino()));
+    let pid = pid.to_string();
+    let same = |what| link("self", what).is_some_and(|own| link(&pid, what) == Some(own));
+    same("pid") && same("user") && root("self").is_some_and(|own| root(&pid) == Some(own))
 }
 
 /// Whether what is at a socket's path, owned by `owner`, is `me`'s own socket. Not even root's is
@@ -112,6 +186,9 @@ pub fn prepare(socket: &str) -> Result<(), String> {
             .create(folder)
             .map_err(|e| format!("could not make {}: {e}", folder.display()))?;
         at = check(socket)?;
+    }
+    if let At::Unread(why) = at {
+        return Err(why.into());
     }
     if at == At::Nothing {
         std::os::unix::net::UnixListener::bind(&path)
@@ -248,6 +325,30 @@ mod tests {
         assert_eq!(resolve(text(&dir.join("link/s"))), text(&dir.join("real/s")));
         assert_eq!(resolve(text(&dir.join("link/gone/s"))), text(&dir.join("real/gone/s")));
         assert_eq!(resolve("/no/such/s"), "/no/such/s");
+        assert_eq!(resolve("src/s"), "src/s", "not to depend on where this runs");
+        assert!(check("src/s").is_err());
+        assert!(check(text(&dir.join("link/s"))).unwrap_err().ends_with("is a link now"));
+        assert!(prepare(text(&dir.join("link/s"))).is_err() && !dir.join("real/s").exists());
+    }
+
+    #[test]
+    fn who_answers_is_told_from_no_one() {
+        let (_dir, dir) = folder();
+        let socket = dir.join("s");
+        let server = UnixListener::bind(&socket).unwrap();
+        assert_eq!(check(text(&socket)), Ok(At::Server), "this process");
+        assert!(!elsewhere(text(&socket)));
+        drop(server);
+        assert_eq!(check(text(&socket)), Ok(At::Socket));
+        assert_eq!(answers(&dir.join("none")), At::Socket);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_cannot_be_looked_at_is_not_on_this_machine() {
+        assert!(same_view(std::process::id()));
+        assert!(!same_view(0), "in a container that this one can't see into");
+        assert!(!same_view(u32::MAX), "gone");
     }
 
     #[test]

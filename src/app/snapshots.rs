@@ -120,8 +120,9 @@ fn save_as(
         }
         None => {
             read_at = super::known::now();
-            // Naming workspaces leaves the rest alone: no need to know whether they are open.
-            let known = previous.as_ref().filter(|_| only.is_empty()).map_or(&[][..], |p| &p.workspaces);
+            let mut before = previous.as_ref().map(|p| p.workspaces.clone());
+            super::real_sockets(ctx.terminal.as_ref(), before.as_deref_mut().unwrap_or_default());
+            let known = before.as_deref().unwrap_or_default();
             let open = super::read_open_with(ctx.terminal.as_ref(), &ctx.agents, known)?;
             on_server = open.servers.current.clone();
             let terminal = ctx.terminal.name();
@@ -178,19 +179,22 @@ fn save_as(
             let unseen = |names: Vec<String>| {
                 names.into_iter().map(|w| format!("{w}: its agents can't be seen, so they stay as they were"))
             };
-            let workspaces = match &previous {
+            let workspaces = match &before {
                 Some(p) if !only.is_empty() => {
-                    let mut captured = carry_over(&p.workspaces, captured, current.as_deref());
-                    notes.extend(unseen(keep_unseen(&p.workspaces, &mut captured, &open.servers)));
-                    merge(&p.workspaces, captured, current.as_deref())
+                    let mut captured = carry_over(p, captured, current.as_deref());
+                    notes.extend(unseen(keep_unseen(p, &mut captured, &open.servers)));
+                    merge(p, captured, current.as_deref())
                 }
                 Some(p) => {
-                    let mut captured = carry_over(&p.workspaces, captured, current.as_deref());
-                    notes.extend(unseen(keep_unseen(&p.workspaces, &mut captured, &open.servers)));
-                    let (all, kept) = keep_unread(&p.workspaces, captured, &open.servers);
+                    let mut captured = carry_over(p, captured, current.as_deref());
+                    notes.extend(unseen(keep_unseen(p, &mut captured, &open.servers)));
+                    let (all, kept, replaced) = keep_unread(p, captured, &open.servers);
                     let kept =
                         kept.iter().map(|w| format!("{w}: its tmux server can't be read, so it stays as it was"));
                     notes.extend(kept);
+                    notes.extend(replaced.iter().map(|w| {
+                        format!("{w}: a new session has its name, so it is saved instead; the old one may still run on the server that can't be read")
+                    }));
                     all
                 }
                 None => captured,

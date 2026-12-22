@@ -156,6 +156,7 @@ fn place(
 ) -> (Placement, BTreeMap<usize, String>) {
     let mut placement = Placement::default();
     let mut lost = BTreeMap::new();
+    super::real_sockets(terminal, workspaces);
     for (i, w) in workspaces.iter_mut().enumerate() {
         if let Some(why) = open.servers.may_hold(w) {
             placement.held.insert(i, why);

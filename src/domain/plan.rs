@@ -95,7 +95,8 @@ pub struct Placement {
 
 #[derive(Debug, Default)]
 pub struct Built {
-    /// Some were left closed only because their server was not read (`Placement::held`).
+    /// Some were left closed because their server was not read (`Placement::held`), or not added to an
+    /// open workspace because what runs in it can't be seen (`Servers::unseen`).
     pub held: bool,
     /// The saved workspaces an action opens something of.
     pub opened: BTreeSet<usize>,
@@ -268,6 +269,9 @@ pub fn build_actions_picked(
                 b.skipped.push(format!("{label}: already open"));
                 continue;
             }
+            if unseen && is_picked {
+                b.warnings.push(format!("{label}: it may run there already, which can't be seen"));
+            }
             if unseen && !is_picked {
                 b.skipped.push(format!("{label}: it may run there already"));
                 hidden = true;
@@ -363,17 +367,16 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
 fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
     let name = |w: &'a OpenWorkspace| w.tmux_name.as_deref().unwrap_or(&w.name);
-    // Two servers started in one second number their sessions alike: an ID needs the name too when it
-    // isn't the saved one whole, or is on another socket.
+    // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
+    let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
     let by_id = live.iter().copied().find(|w| {
-        let whole = ws.cmux_workspace_id.as_ref() == Some(&w.id) && ws.tmux_socket == w.tmux_socket;
-        ws.is_same_id(Some(&w.id)) && (whole || name(w) == ws.session_name())
+        // Two servers started in one second number their sessions alike: on another, by name too.
+        let here = w.tmux_socket.as_ref() == server;
+        ws.is_same_id(Some(&w.id)) && (here || name(w) == ws.session_name())
     });
     if by_id.is_some() {
         return by_id;
     }
-    // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
-    let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
     let sessions: HashSet<SessionRef> = ws.tabs.iter().filter_map(Tab::session).collect();
     let best = live
         .iter()

@@ -453,6 +453,7 @@ fn schedule(ctx: &Ctx, command: ScheduleCommand) -> Result<Outcome> {
             confirm_keep(ctx, &name, keep)?;
             let (s, first) = app::schedule::add(ctx, &name, &interval, keep)?;
             let every = format_interval(s.interval);
+            let listed = |warnings: &[String]| warnings.iter().map(|w| format!("\n  ! {w}")).collect::<String>();
             let (first_json, first_text) = match first {
                 Ok(Commit::Saved { version, warnings, .. }) => (
                     json!({"saved": true, "version": version.version, "warnings": warnings}),
@@ -461,12 +462,13 @@ fn schedule(ctx: &Ctx, command: ScheduleCommand) -> Result<Outcome> {
                         version.version,
                         human::count(version.workspaces.len(), "workspace"),
                         human::count(tab_count(&version.workspaces), "tab"),
-                        warnings.iter().map(|w| format!("\n  ! {w}")).collect::<String>()
+                        listed(&warnings)
                     ),
                 ),
-                Ok(Commit::Unchanged { version, .. }) => {
-                    (json!({"saved": false, "version": version}), format!("no changes since v{version}"))
-                }
+                Ok(Commit::Unchanged { version, warnings, .. }) => (
+                    json!({"saved": false, "version": version, "warnings": warnings}),
+                    format!("no changes since v{version}{}", listed(&warnings)),
+                ),
                 Err(e) => (json!({"saved": false, "reason": format!("{e:#}")}), format!("not saved yet ({e:#})")),
             };
             Ok(Outcome::ok(

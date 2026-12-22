@@ -45,8 +45,8 @@ pub struct Servers {
     pub unread: Vec<Unread>,
     /// Sockets of the servers that were read.
     pub read: Vec<String>,
-    /// Those of them whose processes can't be seen from here (one side is in a container): which
-    /// agents run in their tabs isn't known.
+    /// Those of them whose processes can't be seen from here (`ps` failed, or the current server is in
+    /// another container): which agents run in their tabs isn't known.
     pub unseen: Vec<String>,
     /// What runs on every server that was not read, for `domain::running` to find agents in.
     pub processes: Vec<TabProcess>,
@@ -199,6 +199,9 @@ pub trait Terminal {
         self.read_open_state()
     }
     /// Where a workspace saved from the tmux server at `socket` reopens.
+    fn real_socket(&self, socket: &str) -> String {
+        socket.to_string()
+    }
     fn reopen_on(&self, socket: &str) -> Reopen {
         let _ = socket;
         Reopen::Anywhere

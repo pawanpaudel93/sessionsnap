@@ -47,7 +47,9 @@ The web UI speaks the CLI's command protocol on purpose (`POST /api/run` runs an
   workspace carries its server's as `tmux_socket`. `Terminal::reopen_on` says where a saved one goes now.
   `read_open_state_at` also asks the servers of saved workspaces that the search may miss. A server that
   runs but wasn't read is in `OpenState::servers`, and `domain/servers.rs` decides which saved
-  workspaces may still be open on it: restore leaves those closed, save keeps them.
+  workspaces may still be open on it: restore leaves those closed, save keeps them. When a server is read
+  but what runs in it can't be seen (`Servers::unseen`), save keeps the agents saved before and restore
+  adds none.
 - **`SessionHistory`**: one agent's session history: `find`, `title_for`, `scan` (recent sessions).
   Each adapter decides which of its sessions are *recoverable* (interactive, not scripted). An agent
   that hides its launch flags from the terminal (Pi renames its process) keeps its own record of

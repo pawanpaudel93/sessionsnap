@@ -188,16 +188,18 @@ fn keep_names(previous: &[Workspace], captured: &mut [Workspace], current: Optio
 }
 
 /// For a full save: `workspaces` with those of `previous` on a tmux server that runs but can't be
-/// read now, where they were: leaving them out would save them as closed. Returns
-/// their names too.
+/// read now, where they were: leaving them out would save them as closed. Returns their names too, and
+/// those of the ones a new session takes the place of.
 pub fn keep_unread(
     previous: &[Workspace],
     mut workspaces: Vec<Workspace>,
     servers: &Servers,
-) -> (Vec<Workspace>, Vec<String>) {
+) -> (Vec<Workspace>, Vec<String>, Vec<String>) {
     // Unless a newer server on its socket has a session of that name: the two would be one.
     let again = |p| workspaces.iter().any(|w| same(std::slice::from_ref(p), w, servers.current.as_deref()).is_some());
-    let kept: Vec<_> = previous.iter().enumerate().filter(|(_, p)| servers.failed(p) && !again(p)).collect();
+    let unread = previous.iter().enumerate().filter(|(_, p)| servers.failed(p));
+    let (replaced, kept): (Vec<_>, Vec<_>) = unread.partition(|(_, p)| again(p));
+    let replaced: Vec<String> = replaced.iter().map(|(_, p)| p.name.clone()).collect();
     let names: Vec<String> = kept.iter().map(|(_, p)| p.name.clone()).collect();
     // A new session may have taken a kept one's name.
     let mut used = names.clone();
@@ -210,7 +212,7 @@ pub fn keep_unread(
     for (i, p) in kept {
         workspaces.insert(i.min(workspaces.len()), p.clone());
     }
-    (workspaces, names)
+    (workspaces, names, replaced)
 }
 
 /// Gives sessions on servers whose processes can't be seen (`Servers::unseen`) the agents they had in
@@ -280,6 +282,32 @@ mod tests {
                 open_ws("WB", "Beta", "/w/b", &[]),
             ],
         }
+    }
+
+    #[test]
+    fn a_name_in_use_is_never_given_twice() {
+        let on = |name: &str, own: Option<&str>, socket: &str, id: &str| Workspace {
+            windows: vec![],
+            name: name.into(),
+            color: None,
+            cwd: "/w".into(),
+            git_branch: None,
+            pinned: false,
+            tmux_socket: Some(socket.into()),
+            tmux_name: own.map(String::from),
+            cmux_workspace_id: Some(id.into()),
+            tabs: vec![],
+        };
+        let called = |w: &[Workspace]| w.iter().map(|w| (w.name.clone(), w.tmux_name.clone())).collect::<Vec<_>>();
+        // Merged into a snapshot that has a namesake on another server.
+        let had = [on("main", None, "/a/s", "$0@1")];
+        let merged = merge(&had, vec![on("main", None, "/b/s", "$0@2")], Some("/d"));
+        assert_eq!(called(&merged), [("main".into(), None), ("main (2)".into(), Some("main".into()))]);
+        // Two sessions that were one: only the first keeps the name.
+        let now = vec![on("job", None, "/a/s", "$0@1"), on("Job", None, "/a/s", "$1@1")];
+        let old = Workspace { tmux_socket: None, ..on("job", None, "/a/s", "$0@1") };
+        let names = called(&carry_over(&[old], now, Some("/a/s")));
+        assert_eq!(names, [("job".into(), None), ("Job (2)".into(), Some("Job".into()))]);
     }
 
     #[test]

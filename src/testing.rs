@@ -291,6 +291,11 @@ impl Terminal for FakeTerminal {
         self.read_open_state()
     }
 
+    /// As tmux: `/link` is a link to `/run` now.
+    fn real_socket(&self, socket: &str) -> String {
+        if self.name.get() == "tmux" { socket.replace("/link/", "/run/") } else { socket.into() }
+    }
+
     /// As tmux: a server in `/tmp/gone` can't be used.
     fn reopen_on(&self, socket: &str) -> Reopen {
         match self.kind() {
