@@ -277,10 +277,18 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
                     json!({"title": t.title, "cwd": t.cwd, "agent": agent, "sessionId": id})
                 })
                 .collect();
-            json!({"name": w.name, "cwd": w.cwd, "tabs": tabs})
+            let mut row = json!({"name": w.name, "cwd": w.cwd, "tabs": tabs});
+            if let Some(socket) = &w.tmux_socket {
+                row["tmuxSocket"] = json!(socket);
+            }
+            row
         })
         .collect();
-    let text = open.workspaces.iter().map(|w| format!("{} ({} tabs)", w.name, w.tabs.len())).collect::<Vec<_>>();
+    let line = |w: &crate::ports::OpenWorkspace| {
+        let server = w.tmux_socket.as_ref().map(|s| format!("  tmux server {s}")).unwrap_or_default();
+        format!("{} ({} tabs){server}", w.name, w.tabs.len())
+    };
+    let text = open.workspaces.iter().map(line).collect::<Vec<_>>();
     Ok(Outcome::ok(json!({"live": open.live, "workspaces": rows}), text.join("\n")))
 }
 

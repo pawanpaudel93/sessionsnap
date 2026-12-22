@@ -49,6 +49,10 @@ pub struct Workspace {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmux_workspace_id: Option<String>,
+    /// tmux: the socket of the server it was on, when not the default one (`tmux -S`, `tmux -L`,
+    /// or another `TMUX_TMPDIR`); restore reopens it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_socket: Option<String>,
     pub tabs: Vec<Tab>,
     /// tmux: the windows its tabs sat in, in order, when one held several panes. Each takes the
     /// next `tabs` tabs and arranges them by `layout`. Empty: one window per tab.
@@ -224,6 +228,11 @@ pub fn has_control(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
 }
 
+/// True for a tmux socket path restore may use: absolute, with no control characters.
+pub fn is_socket_path(s: &str) -> bool {
+    s.starts_with('/') && !has_control(s)
+}
+
 /// True for UUIDs, the session IDs of Claude Code and Codex.
 pub fn is_session_id(s: &str) -> bool {
     s.len() == 36
@@ -373,6 +382,7 @@ mod tests {
             cwd: "/Users/a/code".into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
             cmux_workspace_id: None,
             tabs: vec![tab("/Users/a/code/api"), tab("/Users/ab/x"), tab("/Users/a"), tab("/opt/y")],
         }];

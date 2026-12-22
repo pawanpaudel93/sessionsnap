@@ -33,6 +33,9 @@ pub enum Action {
     CreateWorkspace {
         name: String,
         cwd: String,
+        /// tmux: the server to create it on, when not the default one (`Workspace::tmux_socket`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_socket: Option<String>,
         tabs: Vec<Tab>,
         /// tmux: its split windows, when every saved tab is opened (`Workspace::windows`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,6 +178,7 @@ pub fn recovered_workspace(
         cwd,
         git_branch: None,
         pinned: false,
+        tmux_socket: None,
         cmux_workspace_id: None,
         tabs,
     };
@@ -285,6 +289,7 @@ pub fn build_actions_picked(
                 b.actions.push(Action::CreateWorkspace {
                     name: ws.name.clone(),
                     cwd: ws.cwd.clone(),
+                    tmux_socket: ws.tmux_socket.clone(),
                     tabs: pending.into_iter().map(|(t, _)| t).collect(),
                     windows: windows.to_vec(),
                 })
@@ -300,7 +305,7 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
 }
 
 /// The open workspace a saved one corresponds to: same terminal ID, else the one holding most of
-/// its agent sessions, else the same name. Only live workspaces (with a ref) count.
+/// its agent sessions, else the same name on the same tmux server. Only live workspaces (with a ref) count.
 fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
     if let Some(id) = &ws.cmux_workspace_id
@@ -321,7 +326,7 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState) -> Option<&'a OpenWo
     if let Some((w, _)) = best {
         return Some(w);
     }
-    live.into_iter().find(|w| w.name.eq_ignore_ascii_case(&ws.name))
+    live.into_iter().find(|w| w.tmux_socket == ws.tmux_socket && w.name.eq_ignore_ascii_case(&ws.name))
 }
 
 #[cfg(test)]
@@ -348,6 +353,7 @@ mod tests {
             cwd: cwd.into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
             cmux_workspace_id: id.map(str::to_string),
             tabs,
         }
@@ -392,12 +398,14 @@ mod tests {
                     tabs: vec![claude_tab("two", "/w/a", B)]
                 },
                 Action::CreateWorkspace {
+                    tmux_socket: None,
                     windows: vec![],
                     name: "Gamma".into(),
                     cwd: "/w/c".into(),
                     tabs: vec![claude_tab("three", "/w/c", C)]
                 },
                 Action::CreateWorkspace {
+                    tmux_socket: None,
                     windows: vec![],
                     name: "Delta".into(),
                     cwd: "/w/d".into(),
@@ -484,6 +492,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::CreateWorkspace {
+                tmux_socket: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -531,6 +540,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::CreateWorkspace {
+                tmux_socket: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -578,6 +588,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::CreateWorkspace {
+                tmux_socket: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -639,6 +650,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::CreateWorkspace {
+                tmux_socket: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),

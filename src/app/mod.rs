@@ -127,8 +127,14 @@ impl Terminal for Detected {
     fn read_open_state(&self) -> anyhow::Result<OpenState> {
         self.get().read_open_state()
     }
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[crate::ports::LaunchTab]) -> anyhow::Result<String> {
-        self.get().create_workspace(name, cwd, tabs)
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        tabs: &[crate::ports::LaunchTab],
+    ) -> anyhow::Result<String> {
+        self.get().create_workspace(name, cwd, tmux_socket, tabs)
     }
     fn add_tab(&self, workspace_ref: &str, tab: &crate::ports::LaunchTab) -> anyhow::Result<()> {
         self.get().add_tab(workspace_ref, tab)

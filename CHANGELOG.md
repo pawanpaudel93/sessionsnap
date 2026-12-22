@@ -4,6 +4,21 @@ All notable changes to sessionsnap are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- tmux: sessions on every tmux server you run are found, not only the default one's: servers
+  started with `tmux -S <path>`, `tmux -L <name>` or another `TMUX_TMPDIR` (a pipeline's, say).
+  Each session is saved with its server's socket (`tmuxSocket`) and restored on that server, or on
+  the default one, with a warning in the plan, when the folder of its socket is gone. `open` shows
+  the server too.
+
+### Fixed
+
+- tmux: an agent session open on another tmux server counts as open, so `recent` no longer lists it
+  and a restore no longer resumes it a second time.
+
 ## [0.2.1] - 2026-11-12
 
 ### Fixed

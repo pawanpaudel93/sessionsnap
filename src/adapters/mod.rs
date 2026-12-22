@@ -21,6 +21,15 @@ pub fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| failure(Exit::Error, "HOME is not set"))
 }
 
+/// This process's user ID.
+pub fn getuid() -> u32 {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid takes nothing and cannot fail.
+    unsafe { getuid() }
+}
+
 /// Quotes `s` for a POSIX shell, without any backslash (a command typed by `cmux send` must not
 /// hold one): an apostrophe becomes `'"'"'`.
 pub fn shell_quote(s: &str) -> String {

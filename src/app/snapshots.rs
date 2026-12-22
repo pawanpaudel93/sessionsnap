@@ -53,8 +53,12 @@ pub fn import(
 ) -> Result<Commit> {
     let mut workspaces = imported.workspaces;
     map_folders(&mut workspaces, maps);
-    // Another machine's cmux IDs would match unrelated workspaces here.
-    workspaces.iter_mut().for_each(|w| w.cmux_workspace_id = None);
+    // Another machine's cmux IDs would match unrelated workspaces here, and its tmux sockets name
+    // servers that are not here.
+    for w in &mut workspaces {
+        w.cmux_workspace_id = None;
+        w.tmux_socket = None;
+    }
     let from = format!("{}@{}", imported.snapshot, imported.version);
     let lock = ctx.store.lock(name)?;
     refuse_scheduled(ctx, name)?;

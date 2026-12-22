@@ -212,6 +212,7 @@ mod tests {
                 cwd: "/w".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
                 tabs,
             }],
             ..Default::default()

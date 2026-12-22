@@ -1250,7 +1250,7 @@ function renderPlan(r, remake) {
     h("h2", {}, "This will open"),
     h("div", {}, plan.actions.map((a) => h("div", { class: "group" },
       h("div", { class: "row" }, icon(a.action === "create-workspace" ? "plus" : "chevron"),
-        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name)) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName))),
+        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name), a.tmuxSocket ? ` on tmux server ${a.tmuxSocket}` : null) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName))),
       h("ul", {}, a.tabs.map((t) => h("li", { class: "ellipsis" }, t.title, t.type !== "agent" && t.command ? h("span", { class: "mono" }, `  runs: ${t.command}`) : null)))))),
     plan.skipped.length
       ? h("details", {}, h("summary", {}, `${plan.skipped.length} already open or skipped`),

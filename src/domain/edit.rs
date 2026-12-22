@@ -399,6 +399,7 @@ mod tests {
                 cwd: "/w/a".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
                 cmux_workspace_id: None,
                 tabs: vec![
                     agent_tab("claude", "one", "/w/a", A),
@@ -412,6 +413,7 @@ mod tests {
                 cwd: "/w/b".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
                 cmux_workspace_id: None,
                 tabs: vec![agent_tab("claude", "two", "/w/b", B)],
             },
@@ -620,6 +622,7 @@ mod tests {
                 cwd: "/w/c".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
                 cmux_workspace_id: None,
                 tabs: vec![],
             }],

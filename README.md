@@ -232,6 +232,13 @@ the agent's resume command into its tab's shell. A name tmux can't hold (`.` or
 `:`) is kept in the session option `@sessionsnap_name`, and a name another session has gets a
 number (`work-2`). With no tmux server running, `save` writes nothing and exits 3.
 
+Every tmux server you run is read, not only the default one: `tmux -S <path>`, `tmux -L <name>` and
+`TMUX_TMPDIR` each start a server that plain `tmux ls` doesn't show, so sessionsnap finds their
+sockets from the running tmux processes (`/proc` on Linux, `lsof` on macOS). A session on one of
+them is saved with its socket and restored on that server, which is started again if needed; when
+the folder of the socket is gone, the plan says so and the session opens on the default server. To
+save only some sessions, name them with `save -w`.
+
 tmux doesn't say which agent runs in a pane, so sessionsnap looks under the pane's shell for an
 agent's process and reads its arguments exactly (`/proc` on Linux, the kernel on macOS). Its session
 is the one the arguments name (`--resume <id>`, `codex resume <id>`, `pi --session <id>`); else,

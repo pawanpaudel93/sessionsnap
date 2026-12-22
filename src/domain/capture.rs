@@ -33,6 +33,7 @@ pub fn capture(open: &OpenState, agents: &dyn AgentCatalog, only: &[String]) -> 
                 cwd: w.cwd.clone(),
                 git_branch: w.git_branch.clone(),
                 pinned: w.pinned,
+                tmux_socket: w.tmux_socket.clone(),
                 cmux_workspace_id: Some(w.id.clone()),
                 tabs,
             }
@@ -123,6 +124,7 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
             cwd: String::new(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
             cmux_workspace_id: None,
             tabs,
         });

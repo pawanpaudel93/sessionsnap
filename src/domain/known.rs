@@ -374,6 +374,7 @@ mod tests {
             cwd: "/w".into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
             cmux_workspace_id: None,
             tabs,
         }]

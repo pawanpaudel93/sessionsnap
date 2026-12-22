@@ -43,6 +43,8 @@ pub struct OpenWorkspace {
     pub git_branch: Option<String>,
     /// Pinned to the top of the terminal's workspace list.
     pub pinned: bool,
+    /// tmux: its server's socket, when not the default server's (`Workspace::tmux_socket`).
+    pub tmux_socket: Option<String>,
     pub tabs: Vec<OpenTab>,
     /// tmux: its windows, in order, each with how many of `tabs` it holds and its layout. Empty
     /// for cmux.
@@ -125,8 +127,9 @@ pub trait Terminal {
     fn ensure_running(&self) -> Result<()>;
     /// Open workspaces and tabs: live when the terminal runs, else from what it last saved.
     fn read_open_state(&self) -> Result<OpenState>;
-    /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12").
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[LaunchTab]) -> Result<String>;
+    /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12"). `tmux_socket`:
+    /// the tmux server to create it on, when not the default one (cmux ignores it).
+    fn create_workspace(&self, name: &str, cwd: &str, tmux_socket: Option<&str>, tabs: &[LaunchTab]) -> Result<String>;
     /// Adds one tab to an open workspace.
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> Result<()>;
     /// Shows `url` in the terminal: points a browser already on its address (ignoring the `#` part)

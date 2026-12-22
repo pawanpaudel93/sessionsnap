@@ -296,6 +296,13 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               <code translate="no">save</code> writes nothing and exits 3.
             </p>
             <p>
+              Every tmux server you run is read, also those started with
+              <code translate="no">tmux -S</code>, <code translate="no">tmux -L</code> or another
+              <code translate="no">TMUX_TMPDIR</code>. A session on one of them is restored on that
+              server; when the folder of its socket is gone, the plan says so and the session opens on
+              the default server.
+            </p>
+            <p>
               tmux doesn't say which agent runs in a pane, so sessionsnap looks under the pane's shell
               for an agent's process and reads its arguments exactly. The session is the one they name
               (<code translate="no">--resume &lt;id&gt;</code>, <code translate="no">codex resume &lt;id&gt;</code>);

@@ -154,6 +154,7 @@ pub fn open_ws(id: &str, name: &str, cwd: &str, tabs: &[(&str, &str, Option<&str
         cwd: cwd.to_string(),
         git_branch: None,
         pinned: false,
+        tmux_socket: None,
         tabs: tabs
             .iter()
             .enumerate()
@@ -276,12 +277,19 @@ impl Terminal for FakeTerminal {
         Ok(self.state.borrow().clone())
     }
 
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[LaunchTab]) -> anyhow::Result<String> {
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> anyhow::Result<String> {
         self.log.borrow_mut().push(format!("create {name} {}", tabs.len()));
         self.launched.borrow_mut().extend(tabs.iter().cloned());
         let mut state = self.state.borrow_mut();
         let id = format!("NEW{}", state.workspaces.len());
         let mut ws = open_ws(&id, name, cwd, &[]);
+        ws.tmux_socket = tmux_socket.map(str::to_string);
         ws.tabs = tabs.iter().map(open_tab).collect();
         state.workspaces.push(ws);
         Ok(format!("workspace:{id}"))

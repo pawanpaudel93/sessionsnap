@@ -197,8 +197,9 @@ pub fn plan(p: &crate::domain::plan::Plan) -> String {
     let mut s = String::new();
     for action in &p.actions {
         match action {
-            Action::CreateWorkspace { name, tabs, .. } => {
-                s.push_str(&format!("+ create workspace {name} ({})\n", count(tabs.len(), "tab")));
+            Action::CreateWorkspace { name, tabs, tmux_socket, .. } => {
+                let server = tmux_socket.as_ref().map(|s| format!(" on tmux server {s}")).unwrap_or_default();
+                s.push_str(&format!("+ create workspace {name} ({}){server}\n", count(tabs.len(), "tab")));
                 tabs.iter().for_each(|t| s.push_str(&tab(t)));
             }
             Action::AddTabs { workspace_name, tabs, .. } => {

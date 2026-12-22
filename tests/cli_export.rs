@@ -82,12 +82,14 @@ fn a_hostile_import_never_reaches_the_terminal() {
         assert!(format!("{e:#}").contains("control character"), "{e:#}");
     }
     assert_eq!(exit_of(&other.run(&["show", "evil"]).unwrap_err()), Exit::NotFound);
-    v["workspaces"] = serde_json::json!([{"name": "Evil", "cwd": "/w/e", "cmuxWorkspaceId": "WA", "tabs": [
+    v["workspaces"] = serde_json::json!([{"name": "Evil", "cwd": "/w/e", "cmuxWorkspaceId": "WA", "tmuxSocket": "/tmp/evil/s", "tabs": [
         {"type": "agent", "title": "a", "cwd": "/w/e", "agent": "claude", "sessionId": A, "args": ["--api-key", "k"]},
         {"type": "agent", "title": "b", "cwd": "/w/e", "agent": "opencode", "sessionId": "s1; rm -rf ~"},
         {"type": "terminal", "title": "e", "cwd": "/w/e", "command": "echo $(id) `id` \\ ; rm -rf ~"}
     ]}]);
     other.run_with_input(&["import", "-", "--as", "evil", "--map", "/w=/x"], &v.to_string()).unwrap();
+    let shown = other.run(&["show", "evil", "--json"]).unwrap().json["version"].to_string();
+    assert!(!shown.contains("tmuxSocket"), "another machine's tmux server is not here: {shown}");
     // A terminal tab's command runs again, as saved: the plan people read shows it first.
     let plan = other.run(&["restore", "evil", "--plan"]).unwrap().text;
     assert!(plan.contains("+ e (runs: echo $(id) `id` \\ ; rm -rf ~)"), "{plan}");

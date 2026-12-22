@@ -18,7 +18,7 @@ pub enum Change {
         from: String,
         to: String,
     },
-    /// Its folder, branch, color or pinning changed: `what` names which.
+    /// Its folder, branch, color, pinning or tmux server changed: `what` names which.
     WorkspaceChanged {
         workspace: String,
         what: Vec<&'static str>,
@@ -83,6 +83,7 @@ pub fn diff(a: &[Workspace], b: &[Workspace]) -> Vec<Change> {
             (o.git_branch != w.git_branch, "branch"),
             (o.color != w.color, "color"),
             (o.pinned != w.pinned, "pinned"),
+            (o.tmux_socket != w.tmux_socket, "tmux server"),
         ]
         .into_iter()
         .filter_map(|(changed, name)| changed.then_some(name))
@@ -184,6 +185,7 @@ mod tests {
             cwd: "/w".into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
             cmux_workspace_id: None,
             tabs,
         }

@@ -11,7 +11,8 @@ and reopens only what is missing. Claude Code, Codex and Pi are fully supported 
 histories are read); 14 more agents are resumed with cmux's documented commands, only when started
 without flags (`sessionsnap agents --json` lists them). Inside tmux it saves and restores tmux
 sessions instead (it uses the terminal it runs in; `--terminal cmux|tmux` picks one); there, a pane whose agent session can't be told
-is saved as a plain tab, and `save` says so.
+is saved as a plain tab, and `save` says so. Sessions on every tmux server of the user are read (`tmux -S`,
+`-L`, another `TMUX_TMPDIR`); one not on the default server has a `tmuxSocket`, and is restored on that server.
 
 ## Rules
 

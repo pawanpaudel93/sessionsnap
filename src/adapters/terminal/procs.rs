@@ -1,8 +1,9 @@
 //! The process table, for terminals that don't say which agent runs in a tab (tmux): each
 //! process's parent, when it started, and its arguments exactly as they were passed (from
 //! `/proc/<pid>/cmdline` on Linux, `sysctl kern.procargs2` on macOS; never from `ps`, which joins
-//! them with spaces).
+//! them with spaces). Also the sockets tmux's servers listen on, wherever they are.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
@@ -16,12 +17,22 @@ pub struct Proc {
     pub started: SystemTime,
 }
 
+/// A tmux server: its process and the socket it listens on, an absolute path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Server {
+    pub pid: u32,
+    pub socket: String,
+}
+
 /// What a terminal adapter needs from the process table; faked in tests.
 pub trait Processes {
     /// Every process.
     fn list(&self) -> Result<Vec<Proc>>;
     /// Process `pid`'s arguments, program first; None when they can't be read (gone, not ours).
     fn argv(&self, pid: u32) -> Option<Vec<String>>;
+    /// Every tmux server of this user, by socket. tmux itself can only be asked about a server
+    /// whose socket is known, and `-S`, `-L` and `TMUX_TMPDIR` put it anywhere.
+    fn tmux_servers(&self) -> Result<Vec<Server>>;
 }
 
 /// The real process table: `ps` for parents and ages, the OS for arguments.
@@ -42,6 +53,117 @@ impl<R: Runner> Processes for System<R> {
     fn argv(&self, pid: u32) -> Option<Vec<String>> {
         argv_of(pid)
     }
+
+    fn tmux_servers(&self) -> Result<Vec<Server>> {
+        let args: Vec<String> = ["-A", "-o", "pid=", "-o", "uid=", "-o", "comm="].map(String::from).to_vec();
+        let out = self.runner.run_timeout("ps", &args, Duration::from_secs(15))?;
+        if !out.success {
+            bail!("`ps` failed: {}", out.stderr.trim());
+        }
+        // Only our own: another user's server (root could read it) is not ours to save.
+        let pids = parse_tmux_pids(&out.stdout, crate::adapters::getuid());
+        let mut servers = if pids.is_empty() { vec![] } else { listening(&self.runner, &pids)? };
+        servers.retain(|s| crate::domain::model::is_socket_path(&s.socket));
+        servers.sort_by(|a, b| a.socket.cmp(&b.socket));
+        servers.dedup();
+        Ok(servers)
+    }
+}
+
+/// The tmux processes of user `uid` in `ps -o pid= -o uid= -o comm=` lines. The name is `tmux`, or
+/// a path to it (macOS), or `tmux: server` (Linux); clients are in it too, but listen on nothing.
+pub fn parse_tmux_pids(text: &str, uid: u32) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim().split_once(char::is_whitespace)?;
+            let (owner, name) = rest.trim_start().split_once(char::is_whitespace)?;
+            let name = name.trim().rsplit('/').next()?;
+            (owner.parse() == Ok(uid) && (name == "tmux" || name.starts_with("tmux:"))).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+/// `socket` as `pid` was given it: a relative one is relative to the folder it runs in.
+fn absolute(socket: &str, folder: impl FnOnce() -> Option<PathBuf>) -> Option<String> {
+    if socket.starts_with('/') {
+        return Some(socket.to_string());
+    }
+    let relative = Path::new(socket).strip_prefix(".").unwrap_or(Path::new(socket));
+    Some(folder()?.join(relative).to_str()?.to_string())
+}
+
+/// The sockets with a path that `pids` listen on, from `/proc`.
+#[cfg(target_os = "linux")]
+fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
+    let mut servers = vec![];
+    for &pid in pids {
+        // Gone since `ps`, or not readable: nothing to list.
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/unix")) else { continue };
+        let held: Vec<String> = fds
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str().map(str::to_string))
+            .filter_map(|link| Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_string()))
+            .collect();
+        let folder = || std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        servers.extend(
+            parse_proc_net_unix(&table)
+                .into_iter()
+                .filter(|(inode, _)| held.contains(inode))
+                .filter_map(|(_, path)| Some(Server { pid, socket: absolute(&path, folder)? })),
+        );
+    }
+    Ok(servers)
+}
+
+/// The sockets with a path that `pids` have open, from macOS's own `lsof`. A client's end has no
+/// path, so these are the servers'.
+#[cfg(not(target_os = "linux"))]
+fn listening<R: Runner>(runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
+    let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let lsof = |what: &[&str]| -> Result<Vec<(u32, String)>> {
+        let args = ["-n", "-P", "-w", "-a", "-p", &list, "-F", "pn"];
+        let args: Vec<String> = args.iter().chain(what).map(|a| a.to_string()).collect();
+        // It exits 1 when one of the processes has no match (or is gone): what it printed counts.
+        Ok(parse_lsof(&runner.run_timeout("/usr/sbin/lsof", &args, Duration::from_secs(15))?.stdout))
+    };
+    let sockets: Vec<_> = lsof(&["-U"])?.into_iter().filter(|(_, n)| !n.starts_with("->")).collect();
+    let folders = if sockets.iter().any(|(_, n)| !n.starts_with('/')) { lsof(&["-d", "cwd"])? } else { vec![] };
+    let folder = |pid| folders.iter().find(|(p, _)| *p == pid).map(|(_, n)| PathBuf::from(n));
+    Ok(sockets.into_iter().filter_map(|(pid, n)| Some(Server { pid, socket: absolute(&n, || folder(pid))? })).collect())
+}
+
+/// The (inode, path) of each listening socket with a path in `/proc/<pid>/net/unix`: `Num RefCount
+/// Protocol Flags Type St Inode Path`, where a listening one has the flag 0x10000.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_net_unix(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut rest = line;
+            let mut fields = vec![];
+            for _ in 0..7 {
+                let (field, tail) = rest.trim_start().split_once(' ')?;
+                fields.push(field);
+                rest = tail;
+            }
+            let listens = u32::from_str_radix(fields[3], 16).ok()? & 0x10000 != 0;
+            // `@…` is an abstract socket: a name, not a path.
+            (listens && !rest.is_empty() && !rest.starts_with('@')).then(|| (fields[6].to_string(), rest.to_string()))
+        })
+        .collect()
+}
+
+/// The (pid, name) pairs in `lsof -F pn` output: a `p<pid>` line, then an `n<name>` line per file.
+#[cfg(any(not(target_os = "linux"), test))]
+pub fn parse_lsof(text: &str) -> Vec<(u32, String)> {
+    let (mut pid, mut out) = (None, vec![]);
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse().ok();
+        } else if let (Some(pid), Some(name)) = (pid, line.strip_prefix('n').filter(|n| !n.is_empty())) {
+            out.push((pid, name.to_string()));
+        }
+    }
+    out
 }
 
 /// `ps -o pid= -o ppid= -o etime=` lines; lines that don't parse are skipped.
@@ -162,6 +284,42 @@ mod tests {
         let procs = parse_ps("  10     1   01:40\n bad line\n 11 10 00:05\n", now);
         assert_eq!(procs.len(), 2);
         assert_eq!(procs[0], Proc { pid: 10, ppid: 1, started: now - Duration::from_secs(100) });
+    }
+
+    #[test]
+    fn finds_this_users_tmux_processes() {
+        let ps = "  10   501 tmux\n 11 501 tmux: server\n 12 501 /opt/home brew/bin/tmux\n 13 0 tmux\n\
+                  14 501 tmuxinator\n 15 501 -zsh\n bad\n";
+        assert_eq!(parse_tmux_pids(ps, 501), [10, 11, 12]);
+    }
+
+    #[test]
+    fn reads_listening_sockets_with_a_path() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+            00000000bb7d6992: 00000002 00000000 00010000 0001 01  3509 /tmp/tmux-0/default\n\
+            00000000c01debff: 00000002 00000000 00010000 0001 01   180 /w/my pipe/s.sock\n\
+            00000000a6d4c009: 00000003 00000000 00000000 0001 03  1253 /tmp/tmux-0/default\n\
+            00000000a6d4c00a: 00000002 00000000 00010000 0001 01  1254 @abstract\n\
+            000000007eba2f9f: 00000003 00000000 00000000 0001 03  3506\n";
+        let found = parse_proc_net_unix(table);
+        let found: Vec<_> = found.iter().map(|(i, p)| (i.as_str(), p.as_str())).collect();
+        assert_eq!(found, [("3509", "/tmp/tmux-0/default"), ("180", "/w/my pipe/s.sock")]);
+    }
+
+    #[test]
+    fn reads_lsof_names_by_process() {
+        let out = "p10\nf6\nn/private/tmp/tmux-501/default\nf7\nn->0x1234\np11\nf6\nn./s.sock\nf8\nn\n";
+        let want = [(10, "/private/tmp/tmux-501/default"), (10, "->0x1234"), (11, "./s.sock")];
+        assert_eq!(parse_lsof(out), want.map(|(p, n)| (p, n.to_string())));
+    }
+
+    #[test]
+    fn a_relative_socket_is_in_its_servers_folder() {
+        let never = || -> Option<PathBuf> { panic!("not needed") };
+        assert_eq!(absolute("/a/s", never).as_deref(), Some("/a/s"));
+        assert_eq!(absolute("./s", || Some("/w/p".into())).as_deref(), Some("/w/p/s"));
+        assert_eq!(absolute("run/s", || Some("/w/p".into())).as_deref(), Some("/w/p/run/s"));
+        assert_eq!(absolute("s", || None), None);
     }
 
     #[test]
