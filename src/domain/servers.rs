@@ -15,9 +15,12 @@ impl Servers {
             // Saved by 0.2.1 or older. Without an ID it was never open: recovered sessions, an import.
             None => id.and(self.current.as_ref())?,
         };
-        // One whose sockets can't be told isn't at a socket that another answered on.
-        let free = !self.read.contains(socket);
-        if id.is_some_and(|id| self.unread.iter().any(|u| u.had(id, socket, free))) {
+        // The server that was read there is the one the ID names, and no longer has it.
+        let closed = |id: &str| {
+            let start = id.split_once('@').and_then(|(_, start)| start.parse::<u64>().ok());
+            start.is_some_and(|start| self.starts.iter().any(|(s, at)| s == socket && *at == start))
+        };
+        if id.is_some_and(|id| !closed(id) && self.unread.iter().any(|u| u.had(id, socket))) {
             return Some(UNREADABLE);
         }
         self.not_read_at(socket)
@@ -40,25 +43,23 @@ impl Servers {
     /// Its server could not be read, or perhaps not found, though it was asked for: not a sign that
     /// `w` is closed.
     pub fn failed(&self, w: &Workspace) -> bool {
-        let asked = |s: &String| !self.not_asked.contains(s);
-        w.tmux_socket.as_ref().is_none_or(asked) && self.may_hold(w).is_some()
+        let asked = !self.only_current || w.tmux_socket.is_none() || w.tmux_socket == self.current;
+        asked && self.may_hold(w).is_some()
     }
 }
 
 impl Unread {
     /// The workspace `id` (`$0@<start>`, or `$0@<start>.<process>` off the usual socket), saved at
     /// `socket`, was on this server. The process and start time are enough, since a link in its path
-    /// may point elsewhere now; so are the process and socket, since a clock may have been set. With no
-    /// process in the ID, a server whose sockets can't be told is it by its start, if `socket` is
-    /// `free` (no other server was read there).
-    fn had(&self, id: &str, socket: &str, free: bool) -> bool {
+    /// may point elsewhere now; so are the process and socket, since a clock may have been set.
+    fn had(&self, id: &str, socket: &str) -> bool {
         let Some((_, server)) = id.split_once('@') else { return false };
         let here = self.sockets.iter().any(|s| s == socket);
         // The process table's times are whole seconds, rounded.
         let then = |s: &str| s.parse::<u64>().is_ok_and(|s| s.abs_diff(self.started) <= 2);
         match server.split_once('.') {
-            Some((start, pid)) => pid.parse() == Ok(self.pid) && (here || then(start)),
-            None => (here || (free && self.sockets.is_empty())) && then(server),
+            Some((start, pid)) => pid.parse() == Ok(self.pid) && (here || self.started == 0 || then(start)),
+            None => here && then(server),
         }
     }
 }
@@ -71,26 +72,18 @@ mod tests {
     fn a_workspace_was_on_the_server_its_id_names() {
         let server = |started| Unread { pid: 60, started, sockets: vec!["/a/s".into()] };
         for id in ["$0@1700.60", "$0@1701.60", "$3@1699", "$3@1702", "$0@9000.60"] {
-            assert!(server(1700).had(id, "/a/s", false), "{id}");
+            assert!(server(1700).had(id, "/a/s"), "{id}");
         }
         for other in ["$0@1700.61", "$0@1703", "$0@", "$0", "WA", ""] {
-            assert!(!server(1700).had(other, "/a/s", true), "{other}");
+            assert!(!server(1700).had(other, "/a/s"), "{other}");
         }
         // Its path is another now: the process and its start say it is the same server.
-        assert!(server(1700).had("$0@1700.60", "/b/s", true));
+        assert!(server(1700).had("$0@1700.60", "/b/s"));
         for other in ["$0@9000.60", "$0@1700"] {
-            assert!(!server(1700).had(other, "/b/s", true), "{other}: a process ID used again, or another server");
+            assert!(!server(1700).had(other, "/b/s"), "{other}: a process ID used again, or another server");
         }
-        assert!(server(0).had("$0@1700.60", "/a/s", true) && !server(0).had("$0@1700", "/a/s", true));
-        // One whose sockets can't be told: any that isn't known to be another's.
-        let hidden = Unread { sockets: vec![], ..server(1700) };
-        for id in ["$0@1700.60", "$0@1701"] {
-            assert!(hidden.had(id, "/a/s", true), "{id}");
-        }
-        assert!(hidden.had("$0@1700.60", "/a/s", false) && !hidden.had("$0@1700", "/a/s", false));
-        for other in ["$0@9000.60", "$0@1700.61", "$0@1703"] {
-            assert!(!hidden.had(other, "/a/s", true), "{other}");
-        }
+        assert!(server(0).had("$0@1700.60", "/a/s") && !server(0).had("$0@1700", "/a/s"));
+        assert!(server(0).had("$0@1700.60", "/b/s"), "nothing says that it is another");
     }
 
     #[test]
@@ -114,6 +107,26 @@ mod tests {
         assert_eq!(servers.may_hold(&ws(None, Some("WA"))), None, "from cmux");
         assert!(servers.may_hold(&ws(Some("/a/s"), None)).is_some());
         assert_eq!(servers.may_hold(&ws(Some("/b/s"), Some("$0@17"))), None);
+        // Left out by choice: held by a restore, but nothing a save was asked for.
+        let unread = vec![Unread { pid: 60, started: 17, sockets: vec!["/d".into()] }];
+        let mut chosen = Servers { current: Some("/d".into()), only_current: true, unread, ..Default::default() };
+        let (other, own) = (ws(Some("/a/s"), Some("$0@17.60")), ws(Some("/d"), Some("$0@17")));
+        assert!(chosen.may_hold(&other).is_some() && !chosen.failed(&other));
+        assert!(chosen.may_hold(&own).is_some() && chosen.failed(&own));
+        chosen.only_current = false;
+        assert!(chosen.failed(&other));
+        // Another server took the socket: what the one before had may still be open, unless the one
+        // that was read there is the one it was on.
+        let unread = vec![Unread { pid: 60, started: 18, sockets: vec!["/d".into()] }];
+        let read = |start| Servers {
+            current: Some("/d".into()),
+            unread: unread.clone(),
+            read: vec!["/d".into()],
+            starts: vec![("/d".into(), start)],
+            ..Default::default()
+        };
+        assert!(read(21).may_hold(&own).is_some() && read(18).may_hold(&own).is_some());
+        assert_eq!(read(17).may_hold(&own), None, "closed there");
         // The search failed, but this one answered.
         let blind =
             Servers { current: Some("/d".into()), unknown: true, read: vec!["/a/s".into()], ..Default::default() };

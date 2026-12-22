@@ -425,7 +425,11 @@ fn a_session_on_a_server_that_was_not_read_is_not_opened_again() {
     use sessionsnap::ports::{Servers, Unread};
     let current = || Servers { current: Some(DEFAULT.into()), current_runs: true, ..Default::default() };
     let cases = [
-        (Servers { not_asked: vec![PIPE.into()], ..current() }, "SESSIONSNAP_TMUX_SERVERS leaves it out", false),
+        (
+            Servers { only_current: true, not_asked: vec![PIPE.into()], ..current() },
+            "SESSIONSNAP_TMUX_SERVERS leaves it out",
+            false,
+        ),
         (Servers { unknown: true, ..current() }, "tmux's servers could not be looked for", true),
         (
             Servers { unread: vec![Unread { pid: 60, started: 17, sockets: vec![PIPE.into()] }], ..current() },
@@ -608,6 +612,7 @@ fn a_moved_session_waits_when_the_default_server_was_not_read() {
     for unread in [true, false] {
         let mut state = env.fake.state.borrow_mut();
         state.servers.unreadable = if unread { vec![DEFAULT.into()] } else { vec![] };
+        state.servers.only_current = !unread;
         state.servers.not_asked = if unread { vec![] } else { vec![DEFAULT.into()] };
         drop(state);
         let plan = env.run(&["restore", "work", "--plan"]).unwrap().json;

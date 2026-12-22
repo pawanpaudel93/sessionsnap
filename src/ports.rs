@@ -37,14 +37,19 @@ pub struct Servers {
     pub current_runs: bool,
     /// Sockets of servers that run but can't be read: what they hold may still be open.
     pub unreadable: Vec<String>,
-    /// Sockets of servers that run but were left out because the user said so.
+    /// Only the current server is asked, because the user said so.
+    pub only_current: bool,
+    /// Sockets of the servers that run and were left out for that.
     pub not_asked: Vec<String>,
     /// Servers could not be looked for: any but the current one may run.
     pub unknown: bool,
-    /// The servers of `unreadable`, and those whose socket another server took.
+    /// The servers of `unreadable`, those whose socket another server took, and those whose sockets
+    /// can't be told.
     pub unread: Vec<Unread>,
     /// Sockets of the servers that were read.
     pub read: Vec<String>,
+    /// Those of them with a session, and when each started (seconds since the epoch).
+    pub starts: Vec<(String, u64)>,
     /// Those of them whose processes can't be seen from here (`ps` failed, or the current server is in
     /// another container): which agents run in their tabs isn't known.
     pub unseen: Vec<String>,
@@ -60,7 +65,7 @@ pub struct Servers {
 pub struct Unread {
     pub pid: u32,
     pub started: u64,
-    /// None when they can't be told.
+    /// When they can't be told: those of the saved workspaces that its command line allows.
     pub sockets: Vec<String>,
 }
 

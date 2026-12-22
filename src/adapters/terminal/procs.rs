@@ -251,8 +251,7 @@ fn named(pid: u32) -> Vec<Server> {
 
 /// tmux run as `argv` by user `uid` uses the socket `path`: the one after `-S`, or in some
 /// `tmux-<uid>` folder the one after `-L`, or `default`.
-#[cfg(target_os = "linux")]
-fn is_named(path: &str, argv: &[String], uid: u32) -> bool {
+pub(super) fn is_named(path: &str, argv: &[String], uid: u32) -> bool {
     let (mut given, mut name) = (None, "default");
     let mut args = argv.iter().skip(1).map(String::as_str);
     while let Some(flags) = args.next().and_then(|a| a.strip_prefix('-')) {
@@ -594,7 +593,6 @@ mod tests {
         assert!(tmux.iter().all(|&(pid, _)| pid != std::process::id()));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_servers_command_line_names_its_socket() {
         let is = |path: &str, args: &str| {

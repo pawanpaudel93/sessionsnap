@@ -14,7 +14,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Result, bail};
 
-use super::procs::{Proc, Processes, System};
+use super::procs::{self, Proc, Processes, System};
 use super::sockets::{self, At};
 use crate::adapters::process::{Output, ProcessRunner, Runner};
 use crate::domain::model::{Window, other_server, unique_name};
@@ -212,7 +212,12 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
     fn read_servers(&self, saved: &[String]) -> Result<Read> {
         let current = &self.current_socket;
         let own = self.panes(None, CALL_TIMEOUT)?;
-        let servers = Servers { current: Some(current.clone()), current_runs: own.is_some(), ..Default::default() };
+        let servers = Servers {
+            current: Some(current.clone()),
+            current_runs: own.is_some(),
+            only_current: self.only_current,
+            ..Default::default()
+        };
         let mut read = Read { servers, ..Default::default() };
         // What each socket answered: each is asked once.
         let mut asked = Asked::new();
@@ -237,6 +242,9 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             let Ok(more) = answer else { continue };
             // One server of this machine, reached by two paths.
             let twice = more.first().is_some_and(|m| read.runs_as(&m.server) && !read.is_elsewhere(m));
+            if let Some(start) = more.first().and_then(Pane::server_start) {
+                read.servers.starts.push((socket.clone(), start));
+            }
             if !twice {
                 read.panes.extend(more);
             }
@@ -259,7 +267,11 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             if read.elsewhere == Some(pid) {
                 continue;
             }
-            read.servers.unread.push(Unread { pid, started: 0, sockets: vec![] });
+            let argv = self.procs.argv(pid).unwrap_or_default();
+            let mut sockets: Vec<String> = saved.iter().map(|s| (self.sockets.resolve)(s)).collect();
+            sockets.push(current.clone());
+            sockets.retain(|s| procs::is_named(s, &argv, crate::adapters::getuid()));
+            read.servers.unread.push(Unread { pid, started: 0, sockets });
             if !self.only_current {
                 let why = "its sockets can't be read";
                 read.warnings.push(format!("left out the tmux sessions of the server with process {pid}: {why}"));
@@ -294,7 +306,11 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             hidden.retain(|&h| h != pid);
             if self.only_current && !sockets.contains(current) {
                 read.servers.not_asked.extend(sockets.iter().cloned());
-                read.unread.push(pid);
+                if guessed {
+                    hidden.push(pid);
+                } else {
+                    read.unread.push(pid);
+                }
                 continue;
             }
             // Read already; what runs under it is all that can be told of its agents.
@@ -303,6 +319,14 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                 continue;
             }
             let (mut why, mut read_it) = (None, false);
+            let mut sockets = sockets.clone();
+            if guessed {
+                // Only where a server answers, or may.
+                sockets.retain(|s| {
+                    asked.contains_key(s) || matches!((self.sockets.check)(s), Ok(At::Server | At::Unread(_)))
+                });
+            }
+            let mut others = vec![];
             for socket in sockets.iter().filter(|&s| !self.only_current || s == current) {
                 let answer = asked
                     .entry(socket.clone())
@@ -312,6 +336,7 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                     // Another server took its path: only the newer one answers.
                     Ok(panes) if !self.is_server(pid, socket, panes, read.elsewhere.is_some()) => {
                         if guessed {
+                            others.push(socket.clone());
                             continue;
                         }
                         Err("another tmux server took its socket".to_string())
@@ -327,7 +352,8 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                 }
             }
             if let Some((socket, why)) = why {
-                missed.push(Missed { pid, sockets: sockets.clone(), socket, why });
+                sockets.retain(|s| !others.contains(s));
+                missed.push(Missed { pid, sockets, socket, why });
             } else if !read_it {
                 hidden.push(pid);
             }
@@ -703,6 +729,11 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
 }
 
 impl Pane {
+    /// When its server started.
+    fn server_start(&self) -> Option<u64> {
+        self.workspace_id.split_once('@')?.1.split('.').next()?.parse().ok()
+    }
+
     /// Places a pane on the server at `socket`. The usual server's sessions keep the IDs older
     /// versions saved; another's get the server's process ID in theirs, since two servers may
     /// start in one second and both number sessions from `$0`.
@@ -1520,8 +1551,19 @@ mod tests {
         assert_eq!(open.servers.unread, [Unread { pid: 60, started: 0, sockets: vec![] }]);
         assert!(open.servers.unreadable.is_empty());
         assert!(messages(&open)[0].ends_with("process 60: its sockets can't be read"), "{:?}", messages(&open));
+        // No server answers at the one it may be on: that says nothing of what was there.
+        t.procs.servers = servers(&[DEFAULT, (60, "/run/dead/s")]);
+        t.procs.argv.insert(60, strings(&["tmux", "-S", "/run/dead/s"]));
+        let open = t.read_open_state_at(&["/run/dead/s".into()]).unwrap();
+        assert_eq!(open.servers.unread, [Unread { pid: 60, started: 0, sockets: vec!["/run/dead/s".into()] }]);
+        assert_eq!(open.servers.unreadable, Vec::<String>::new());
+        assert_eq!(open.servers.starts, [(DEFAULT.1.to_string(), 1700)]);
         t.only_current = true;
         assert!(messages(&t.read_open_state().unwrap()).is_empty());
+        t.procs.servers = servers(&[DEFAULT, (60, PIPE)]);
+        let open = t.read_open_state().unwrap();
+        assert_eq!(open.servers.unread.len(), 1, "it may be on another socket than the one guessed");
+        assert!(messages(&open).is_empty() && open.servers.not_asked == [PIPE]);
     }
 
     #[test]
