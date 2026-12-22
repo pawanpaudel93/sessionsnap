@@ -147,6 +147,8 @@ struct Missed {
     sockets: Vec<String>,
     socket: String,
     why: String,
+    /// They are a guess, from its command line.
+    guessed: bool,
 }
 
 impl<R: Runner, P: Processes> Tmux<R, P> {
@@ -250,12 +252,20 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             }
             read.servers.read.push(socket);
         }
-        for Missed { pid, sockets, socket, why } in missed {
+        let mut usual: Vec<String> = saved.iter().map(|s| (self.sockets.resolve)(s)).collect();
+        usual.push(current.clone());
+        // Those a server may be on whose sockets can't be told.
+        let allowed = |pid: u32| -> Vec<String> {
+            let argv = self.procs.argv(pid).unwrap_or_default();
+            usual.iter().filter(|s| procs::is_named(s, &argv, crate::adapters::getuid())).cloned().collect()
+        };
+        for Missed { pid, sockets, socket, why, guessed } in missed {
             // Read after all, at a socket saved before its path changed.
             if read.runs_as(&pid.to_string()) {
                 continue;
             }
             read.leave_out(&socket, &format!(" (process {pid})"), &why);
+            let sockets = if guessed { allowed(pid) } else { sockets };
             read.servers.unread.push(Unread { pid, started: 0, sockets });
             read.unread.push(pid);
         }
@@ -267,11 +277,7 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             if read.elsewhere == Some(pid) {
                 continue;
             }
-            let argv = self.procs.argv(pid).unwrap_or_default();
-            let mut sockets: Vec<String> = saved.iter().map(|s| (self.sockets.resolve)(s)).collect();
-            sockets.push(current.clone());
-            sockets.retain(|s| procs::is_named(s, &argv, crate::adapters::getuid()));
-            read.servers.unread.push(Unread { pid, started: 0, sockets });
+            read.servers.unread.push(Unread { pid, started: 0, sockets: allowed(pid) });
             if !self.only_current {
                 let why = "its sockets can't be read";
                 read.warnings.push(format!("left out the tmux sessions of the server with process {pid}: {why}"));
@@ -353,7 +359,7 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             }
             if let Some((socket, why)) = why {
                 sockets.retain(|s| !others.contains(s));
-                missed.push(Missed { pid, sockets, socket, why });
+                missed.push(Missed { pid, sockets, socket, why, guessed });
             } else if !read_it {
                 hidden.push(pid);
             }
@@ -1558,6 +1564,12 @@ mod tests {
         assert_eq!(open.servers.unread, [Unread { pid: 60, started: 0, sockets: vec!["/run/dead/s".into()] }]);
         assert_eq!(open.servers.unreadable, Vec::<String>::new());
         assert_eq!(open.servers.starts, [(DEFAULT.1.to_string(), 1700)]);
+        // One of that name that can't be read may be it, or not.
+        t.procs.servers = servers(&[DEFAULT, (60, "/c/tmux-501/default")]);
+        t.procs.argv.insert(60, strings(&["tmux", "-S", DEFAULT.1]));
+        let open = t.read_open_state().unwrap();
+        assert_eq!(open.servers.unread, [Unread { pid: 60, started: 0, sockets: vec![DEFAULT.1.into()] }]);
+        assert_eq!(open.servers.unreadable, ["/c/tmux-501/default"]);
         t.only_current = true;
         assert!(messages(&t.read_open_state().unwrap()).is_empty());
         t.procs.servers = servers(&[DEFAULT, (60, PIPE)]);

@@ -59,7 +59,7 @@ impl Unread {
         let then = |s: &str| s.parse::<u64>().is_ok_and(|s| s.abs_diff(self.started) <= 2);
         match server.split_once('.') {
             Some((start, pid)) => pid.parse() == Ok(self.pid) && (here || self.started == 0 || then(start)),
-            None => here && then(server),
+            None => here && (self.started == 0 || then(server)),
         }
     }
 }
@@ -82,7 +82,9 @@ mod tests {
         for other in ["$0@9000.60", "$0@1700"] {
             assert!(!server(1700).had(other, "/b/s"), "{other}: a process ID used again, or another server");
         }
-        assert!(server(0).had("$0@1700.60", "/a/s") && !server(0).had("$0@1700", "/a/s"));
+        // `ps` failed.
+        assert!(server(0).had("$0@1700.60", "/a/s") && server(0).had("$0@1700", "/a/s"));
+        assert!(!server(0).had("$0@1700", "/b/s"));
         assert!(server(0).had("$0@1700.60", "/b/s"), "nothing says that it is another");
     }
 

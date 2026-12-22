@@ -12,7 +12,8 @@ app/          use cases         save, restore, apply, edit, sessions, recent, ag
                                 install, update, uninstall
      │
 domain/       pure logic        model (snapshot format), capture, flags, diff, edit ops, restore plans,
-                                running (the agent in a tab's processes), terminal (which terminal)
+                                running (the agent in a tab's processes), terminal (which terminal),
+                                servers (which tmux servers were read)
      │  depends only on
 ports.rs      interfaces        Terminal, SessionHistory, AgentCatalog, Snapshots, Releases, Scheduler
      ▲  implemented by

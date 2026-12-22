@@ -65,7 +65,8 @@ pub struct Servers {
 pub struct Unread {
     pub pid: u32,
     pub started: u64,
-    /// When they can't be told: those of the saved workspaces that its command line allows.
+    /// When they can't be told: those of the saved workspaces, and the current server's, that its
+    /// command line allows.
     pub sockets: Vec<String>,
 }
 
