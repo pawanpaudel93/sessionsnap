@@ -2,7 +2,7 @@ mod common;
 
 use common::setup;
 use sessionsnap::error::Exit;
-use sessionsnap::testing::FakeScheduler;
+use sessionsnap::testing::{A, FakeScheduler};
 
 #[test]
 fn a_save_from_tmux_says_so_and_a_cmux_one_does_not() {
@@ -41,7 +41,7 @@ fn the_terminal_option_takes_only_known_terminals() {
 #[test]
 fn an_agent_found_in_a_tabs_processes_is_saved_and_a_hostile_flag_never_reaches_a_command() {
     use sessionsnap::ports::TabProcess;
-    use sessionsnap::testing::{A, open_ws};
+    use sessionsnap::testing::open_ws;
     let env = setup();
     env.fake.name.set("tmux");
     let mut ws = open_ws("$1", "work", "/w/a", &[("fix", "/w/a", None)]);
@@ -208,4 +208,195 @@ fn pi_flags_come_from_its_own_record() {
     let commands: Vec<Option<String>> = env.fake.launched.borrow().iter().map(|t| t.command.clone()).collect();
     assert!(commands.contains(&Some(format!("pi --session {A} --tools read --offline"))), "{commands:?}");
     assert!(commands.contains(&Some(format!("pi --session {B}"))), "{commands:?}");
+}
+
+const DEFAULT: &str = "/tmp/tmux-501/default";
+const PIPE: &str = "/run/pipe/s.sock";
+
+/// tmux with these sessions open, as (ID, name, socket, agent session), plain `tmux` using `DEFAULT`.
+fn open_sessions(env: &common::Env, sessions: &[(&str, &str, &str, Option<&str>)]) {
+    use sessionsnap::testing::open_ws;
+    env.fake.name.set("tmux");
+    let mut state = env.fake.state.borrow_mut();
+    state.live = !sessions.is_empty();
+    state.servers.current = Some(DEFAULT.into());
+    state.workspaces = sessions
+        .iter()
+        .map(|&(id, name, socket, agent)| {
+            let mut w = open_ws(id, name, "/w/a", &[("t", "/w/a", agent)]);
+            w.tmux_socket = Some(socket.into());
+            if let Some((plain, _)) = name.split_once(" (") {
+                w.tmux_name = Some(plain.into());
+            }
+            w
+        })
+        .collect();
+}
+
+/// The (name, socket) of what is open.
+fn on_servers(env: &common::Env) -> Vec<(String, Option<String>)> {
+    env.fake.state.borrow().workspaces.iter().map(|w| (w.name.clone(), w.tmux_socket.clone())).collect()
+}
+
+#[test]
+fn a_session_on_another_server_is_saved_shown_and_restored_there() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "job", PIPE, Some(A))]);
+    let open = env.run(&["open", "--json"]).unwrap();
+    assert_eq!(open.json["workspaces"][1]["tmuxSocket"], PIPE);
+    assert!(open.json.get("warnings").is_none());
+    assert_eq!(open.text, format!("main (1 tabs)\njob (1 tabs)  tmux server {PIPE}"));
+    env.run(&["save", "work"]).unwrap();
+    let shown = env.run(&["show", "work", "--json"]).unwrap();
+    assert_eq!(shown.json["version"]["workspaces"][1]["tmuxSocket"], PIPE);
+    assert!(shown.text.contains(PIPE) && !shown.text.contains(DEFAULT), "{}", shown.text);
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo, "nothing changed");
+
+    open_sessions(&env, &[]);
+    let plan = env.run(&["restore", "work", "--plan", "--json"]).unwrap();
+    assert_eq!(plan.json["plan"]["actions"][1]["tmuxSocket"], PIPE);
+    assert!(plan.text.contains(&format!("job (1 tab) on tmux server {PIPE}")), "{}", plan.text);
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    let want = [("main".to_string(), Some(DEFAULT.to_string())), ("job".to_string(), Some(PIPE.to_string()))];
+    assert_eq!(on_servers(&env), want);
+    assert_eq!(env.run(&["restore", "work"]).unwrap().exit, Exit::NothingToDo, "restored once");
+}
+
+#[test]
+fn one_name_on_two_servers_stays_two_sessions() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "main (2)", PIPE, Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    // From inside the other server its session has the plain name: still the same two.
+    open_sessions(&env, &[("$0", "main (2)", DEFAULT, None), ("$1", "main", PIPE, Some(A))]);
+    env.fake.state.borrow_mut().servers.current = Some(PIPE.into());
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo);
+    // One of them alone replaces its own workspace, not its namesake.
+    env.fake.state.borrow_mut().workspaces[1].git_branch = Some("fix".into());
+    env.run(&["save", "work", "-w", "main"]).unwrap();
+    let saved = env.run(&["show", "work", "--json"]).unwrap().json["version"]["workspaces"].clone();
+    let row = |i: usize| (saved[i]["name"].as_str(), saved[i]["tmuxSocket"].as_str(), saved[i]["tmuxName"].as_str());
+    assert_eq!(row(0), (Some("main"), Some(DEFAULT), None));
+    assert_eq!(saved.as_array().unwrap().len(), 2);
+    assert_eq!((saved[0]["gitBranch"].as_str(), saved[1]["gitBranch"].as_str()), (None, Some("fix")));
+    assert_eq!(row(1), (Some("main (2)"), Some(PIPE), Some("main")));
+    // Each opens under its own name.
+    open_sessions(&env, &[]);
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    let want = [("main".to_string(), Some(DEFAULT.to_string())), ("main".to_string(), Some(PIPE.to_string()))];
+    assert_eq!(on_servers(&env), want);
+}
+
+#[test]
+fn a_server_that_cannot_be_read_is_named_and_its_sessions_are_not_opened_twice() {
+    use sessionsnap::ports::OpenWarning;
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "job", PIPE, Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    let unreadable = |sessions: &[(&str, &str, &str, Option<&str>)]| {
+        open_sessions(&env, sessions);
+        let mut state = env.fake.state.borrow_mut();
+        state.servers.unreadable = vec![PIPE.into()];
+        state.warnings = vec![OpenWarning { workspace: None, message: "left out the server".into() }];
+    };
+    unreadable(&[("$0", "main", DEFAULT, None)]);
+    let open = env.run(&["open"]).unwrap();
+    assert_eq!(open.json["warnings"], serde_json::json!(["left out the server"]));
+    assert!(open.text.ends_with("! left out the server"), "{}", open.text);
+    let o = env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(o.exit, Exit::NothingToDo, "{}", o.text);
+    assert!(!o.text.contains("everything is already open"), "{}", o.text);
+    let warnings = o.json["plan"]["warnings"].to_string();
+    assert!(warnings.contains("left out the server") && warnings.contains("job: its tmux server runs"), "{warnings}");
+    // A save keeps them as they were, and a new session takes no kept name.
+    unreadable(&[("$0", "main", DEFAULT, None)]);
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo);
+    unreadable(&[("$0", "main", DEFAULT, None), ("$2", "job", DEFAULT, None)]);
+    let o = env.run(&["save", "work"]).unwrap();
+    assert!(o.json["warnings"].to_string().contains("job: its tmux server can't be read, so it stays as it was"));
+    let saved = env.run(&["show", "work", "--json"]).unwrap().json["version"]["workspaces"].clone();
+    let names: Vec<_> =
+        saved.as_array().unwrap().iter().map(|w| (w["name"].as_str().unwrap(), &w["tmuxSocket"])).collect();
+    assert_eq!(names, [("main", &DEFAULT.into()), ("job", &PIPE.into()), ("job (2)", &DEFAULT.into())]);
+    assert_eq!(saved[1]["tabs"][0]["sessionId"], A);
+    unreadable(&[]);
+    let e = env.run(&["save", "work"]).unwrap_err();
+    assert_eq!(e.to_string(), "no tmux session can be read: left out the server");
+}
+
+#[test]
+fn a_session_whose_server_is_lost_never_joins_a_namesake() {
+    let env = setup();
+    open_sessions(&env, &[("$1", "main", "/tmp/gone/s", Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None)]);
+    let o = env.run(&["restore", "work", "--plan"]).unwrap();
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(o.json["plan"]["actions"][0]["action"], "create-workspace");
+    let warnings = o.json["plan"]["warnings"].to_string();
+    assert!(warnings.contains("main: its folder is gone, so it opens on the default tmux server"), "{warnings}");
+    assert_eq!(on_servers(&env)[1].1.as_deref(), Some(DEFAULT));
+}
+
+/// A version 0.2.1 saved, on the server plain `tmux` used: no socket, and an ID without the server's
+/// process.
+#[test]
+fn a_version_without_sockets_works_as_it_did() {
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "main", DEFAULT, None), ("$1@17", "job", DEFAULT, Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    let strip = |dir: &std::path::Path| {
+        for f in std::fs::read_dir(dir.join("snapshots/work")).unwrap() {
+            let path = f.unwrap().path();
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            for w in v["workspaces"].as_array_mut().into_iter().flatten() {
+                w.as_object_mut().unwrap().remove("tmuxSocket").expect("saved with its server");
+            }
+            std::fs::write(&path, v.to_string()).unwrap();
+        }
+    };
+    strip(&env.dir.path().join("store"));
+    let plan = |env: &common::Env| env.run(&["restore", "work", "--plan"]).unwrap();
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo, "the server alone is not a change");
+    assert_eq!(plan(&env).exit, Exit::NothingToDo, "open here");
+    // Saved inside another server: found there by its ID, from anywhere.
+    open_sessions(&env, &[("$0@17.60", "main", PIPE, None), ("$1@17.60", "job", PIPE, None)]);
+    assert_eq!(plan(&env).json["plan"]["actions"][0]["workspaceName"], "job", "{}", plan(&env).text);
+    // A namesake on another server is not it.
+    open_sessions(&env, &[("$5@99.60", "main", PIPE, None)]);
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(on_servers(&env)[1..], [("main".to_string(), None), ("job".to_string(), None)], "where tmux picks");
+}
+
+#[test]
+fn a_scheduled_save_waits_for_the_default_server() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "job", PIPE, None)]);
+    env.run(&["schedule", "add", "work", "--interval", "10m"]).unwrap();
+    // After a reboot, only the pipeline's server is up yet.
+    open_sessions(&env, &[("$1", "job", PIPE, None)]);
+    let o = env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(
+        (o.exit, o.json["reason"].as_str()),
+        (Exit::NothingToDo, Some("the default tmux server is not running"))
+    );
+    // One that never had a session on the default server doesn't wait for it.
+    env.run(&["schedule", "add", "pipe", "--interval", "10m"]).unwrap();
+    open_sessions(&env, &[("$1", "job", PIPE, None), ("$2", "more", PIPE, None)]);
+    env.run(&["schedule", "run", "pipe"]).unwrap();
+    let v = env.run(&["show", "pipe", "--json"]).unwrap().json;
+    assert_eq!(v["version"]["workspaces"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn renaming_a_numbered_session_renames_it_on_its_server() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "main (2)", PIPE, None)]);
+    env.run(&["save", "work"]).unwrap();
+    env.run_with_input(&["edit", "work", "--batch", "-"], r#"[{"op":"ws-rename","ws":"main (2)","to":"pipeline"}]"#)
+        .unwrap();
+    open_sessions(&env, &[]);
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(on_servers(&env)[1], ("pipeline".to_string(), Some(PIPE.to_string())));
 }

@@ -285,11 +285,18 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
         })
         .collect();
     let line = |w: &crate::ports::OpenWorkspace| {
-        let server = w.tmux_socket.as_ref().map(|s| format!("  tmux server {s}")).unwrap_or_default();
-        format!("{} ({} tabs){server}", w.name, w.tabs.len())
+        format!("{} ({} tabs){}", w.name, w.tabs.len(), human::server(&w.tmux_socket, "  "))
     };
-    let text = open.workspaces.iter().map(line).collect::<Vec<_>>();
-    Ok(Outcome::ok(json!({"live": open.live, "workspaces": rows}), text.join("\n")))
+    let mut text: Vec<String> = open.workspaces.iter().map(line).collect();
+    let mut out = json!({"live": open.live, "workspaces": rows});
+    // What is missing here; a workspace's own warnings are about saving it.
+    let unread: Vec<&str> =
+        open.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.as_str()).collect();
+    if !unread.is_empty() {
+        out["warnings"] = json!(unread);
+        text.extend(unread.iter().map(|w| format!("! {w}")));
+    }
+    Ok(Outcome::ok(out, text.join("\n")))
 }
 
 fn list(ctx: &Ctx, cwd: Option<&str>) -> Result<Outcome> {
@@ -672,9 +679,14 @@ fn restore(
 fn plan_then_apply(ctx: &Ctx, source: PlanSource, plan_only: bool) -> Result<Outcome> {
     let plan = app::restore::prepare(ctx, source, plan_only)?;
     if plan.is_empty() {
+        let held = plan.skipped.iter().any(|s| s.ends_with("can't be read"));
         return Ok(Outcome::ok(
             json!({"plan": plan, "applied": false}),
-            format!("{}\nNothing to restore: everything is already open.", human::plan(&plan)),
+            format!(
+                "{}\nNothing to restore{}",
+                human::plan(&plan),
+                if held { "." } else { ": everything is already open." }
+            ),
         )
         .with_exit(Exit::NothingToDo));
     }

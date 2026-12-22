@@ -128,6 +128,7 @@ fn copied_workspaces_get_known_flags() {
         git_branch: None,
         pinned: false,
         tmux_socket: None,
+        tmux_name: None,
         cmux_workspace_id: None,
         tabs: vec![tab],
     };

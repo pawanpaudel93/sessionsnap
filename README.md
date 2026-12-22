@@ -162,7 +162,8 @@ sessionsnap import work.json --map /Users/me=/home/me   # save it there, its fol
 
 `export` writes only the snapshot: folders, titles, commands and agent session IDs, never an
 agent's history of a session. Resuming an agent tab on the other machine needs that session there
-too. An import is checked like any version file when restored, and
+too. A tmux session's server is left out of an import: its sessions
+open on this machine's default server. An import is checked like any version file when restored, and
 `restore --plan` shows the command each terminal tab will run: read it before restoring a file
 from someone else. A tab whose folder is gone (a removed git worktree) is restored as a plain shell
 in your home folder, with a warning.
@@ -235,11 +236,16 @@ number (`work-2`). With no tmux server running, `save` writes nothing and exits 
 Every tmux server you run is read, not only the default one: `tmux -S <path>`, `tmux -L <name>` and
 `TMUX_TMPDIR` each start a server that plain `tmux ls` doesn't show, so sessionsnap finds their
 sockets from the running tmux processes (`/proc` on Linux, `lsof` on macOS). A session on one of
-them is saved with its socket and restored on that server, which is started again if needed; when
-the folder of the socket is gone, the plan says so and the session opens on the default server. To
-save only some sessions, name them with `save -w`.
+them is saved with its socket and restored on that server, which is started again if needed. When
+that socket can't be used, the plan says why and the session opens on the default server: its folder
+is gone, or another user owns or could replace it (a tmux client gives the server it connects to its
+whole environment, so sessionsnap never connects to one that isn't yours). A server that runs but
+can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
+again: it may still be open there. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
+still called `main` on its server. To save only some sessions, name them with `save -w`; to read only
+the server plain `tmux` uses, set `SESSIONSNAP_TMUX_SERVERS=current`.
 
-tmux doesn't say which agent runs in a pane, so sessionsnap looks under the pane's shell for an
+tmux doesn't say which agent runs in a pane, so sessionsnap looks in the pane, and under its shell, for an
 agent's process and reads its arguments exactly (`/proc` on Linux, the kernel on macOS). Its session
 is the one the arguments name (`--resume <id>`, `codex resume <id>`, `pi --session <id>`); else,
 for Claude Code, Codex and Pi, the one session in that folder changed since the agent started, or the newest when the
@@ -400,6 +406,7 @@ Details:
 | Codex sessions (read) | `~/.codex/sessions` | `SESSIONSNAP_CODEX_DIR` (another `~/.codex`) |
 | cmux binary | `cmux` on `PATH` | `SESSIONSNAP_CMUX_BIN` |
 | tmux binary | `tmux` on `PATH` | `SESSIONSNAP_TMUX_BIN` |
+| tmux servers read | every one you run | `SESSIONSNAP_TMUX_SERVERS` (`current`: only the one plain `tmux` uses) |
 | cmux state file (read) | macOS: `~/Library/Application Support/cmux/session-com.cmuxterm.app.json`; Linux: `$XDG_STATE_HOME/cmux/` (default `~/.local/state/cmux/`), same name; a placeholder until Linux is supported | `SESSIONSNAP_CMUX_STATE` |
 | cmux socket (web UI) | `$CMUX_SOCKET_PATH` (or its older name `$CMUX_SOCKET`), else the path in `~/Library/Application Support/cmux/last-socket-path` | `SESSIONSNAP_CMUX_SOCKET` |
 | Claude Code skill (`install-skill`) | `~/.claude/skills/sessionsnap/SKILL.md` | `SESSIONSNAP_SKILLS_DIR` (instead of `~/.claude/skills`) |

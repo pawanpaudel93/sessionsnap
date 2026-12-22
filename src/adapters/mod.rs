@@ -30,6 +30,18 @@ pub fn getuid() -> u32 {
     unsafe { getuid() }
 }
 
+/// This process may write in `path`.
+pub fn writable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const W_OK: std::ffi::c_int = 2;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call, which only reads it.
+    unsafe { access(path.as_ptr(), W_OK) == 0 }
+}
+
 /// Quotes `s` for a POSIX shell, without any backslash (a command typed by `cmux send` must not
 /// hold one): an apostrophe becomes `'"'"'`.
 pub fn shell_quote(s: &str) -> String {

@@ -63,8 +63,8 @@ impl<R: Runner> Processes for System<R> {
         // Only our own: another user's server (root could read it) is not ours to save.
         let pids = parse_tmux_pids(&out.stdout, crate::adapters::getuid());
         let mut servers = if pids.is_empty() { vec![] } else { listening(&self.runner, &pids)? };
-        servers.retain(|s| crate::domain::model::is_socket_path(&s.socket));
-        servers.sort_by(|a, b| a.socket.cmp(&b.socket));
+        servers.retain(|s| s.socket.starts_with('/') && !crate::domain::model::has_control(&s.socket));
+        servers.sort_by(|a, b| (&a.socket, a.pid).cmp(&(&b.socket, b.pid)));
         servers.dedup();
         Ok(servers)
     }
@@ -77,13 +77,14 @@ pub fn parse_tmux_pids(text: &str, uid: u32) -> Vec<u32> {
         .filter_map(|line| {
             let (pid, rest) = line.trim().split_once(char::is_whitespace)?;
             let (owner, name) = rest.trim_start().split_once(char::is_whitespace)?;
-            let name = name.trim().rsplit('/').next()?;
+            // A leading `-`: started as a login shell (a terminal's own command).
+            let name = name.trim().rsplit('/').next()?.trim_start_matches('-');
             (owner.parse() == Ok(uid) && (name == "tmux" || name.starts_with("tmux:"))).then(|| pid.parse().ok())?
         })
         .collect()
 }
 
-/// `socket` as `pid` was given it: a relative one is relative to the folder it runs in.
+/// `socket` as its server was given it: a relative one is relative to `folder`, where it runs.
 fn absolute(socket: &str, folder: impl FnOnce() -> Option<PathBuf>) -> Option<String> {
     if socket.starts_with('/') {
         return Some(socket.to_string());
@@ -99,7 +100,9 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
     for &pid in pids {
         // Gone since `ps`, or not readable: nothing to list.
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        let Ok(table) = std::fs::read_to_string(format!("/proc/{pid}/net/unix")) else { continue };
+        // Every program's socket is listed, and a path is any bytes.
+        let Ok(table) = std::fs::read(format!("/proc/{pid}/net/unix")) else { continue };
+        let table = String::from_utf8_lossy(&table);
         let held: Vec<String> = fds
             .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str().map(str::to_string))
             .filter_map(|link| Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_string()))
@@ -109,10 +112,28 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
             parse_proc_net_unix(&table)
                 .into_iter()
                 .filter(|(inode, _)| held.contains(inode))
-                .filter_map(|(_, path)| Some(Server { pid, socket: absolute(&path, folder)? })),
+                .filter_map(|(_, path)| Some(Server { pid, socket: absolute(&path, folder)? }))
+                .filter(|s| same_files(pid) || same_file(s)),
         );
     }
     Ok(servers)
+}
+
+/// `pid` sees the same files as this process (the same mount namespace).
+#[cfg(target_os = "linux")]
+fn same_files(pid: u32) -> bool {
+    let view = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
+    view("self") == view(&pid.to_string())
+}
+
+/// A server in a container names a path of its own: here that is another file, or none, unless
+/// the folder is shared.
+#[cfg(target_os = "linux")]
+fn same_file(s: &Server) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |path: &str| std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let here = file(&s.socket);
+    here.is_some() && here == file(&format!("/proc/{}/root{}", s.pid, s.socket))
 }
 
 /// The sockets with a path that `pids` have open, from macOS's own `lsof`. A client's end has no
@@ -124,7 +145,12 @@ fn listening<R: Runner>(runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
         let args = ["-n", "-P", "-w", "-a", "-p", &list, "-F", "pn"];
         let args: Vec<String> = args.iter().chain(what).map(|a| a.to_string()).collect();
         // It exits 1 when one of the processes has no match (or is gone): what it printed counts.
-        Ok(parse_lsof(&runner.run_timeout("/usr/sbin/lsof", &args, Duration::from_secs(15))?.stdout))
+        let out = runner.run_timeout("/usr/sbin/lsof", &args, Duration::from_secs(15))?;
+        let found = parse_lsof(&out.stdout);
+        if found.is_empty() && !out.stderr.trim().is_empty() {
+            bail!("`lsof` failed: {}", out.stderr.trim());
+        }
+        Ok(found)
     };
     let sockets: Vec<_> = lsof(&["-U"])?.into_iter().filter(|(_, n)| !n.starts_with("->")).collect();
     let folders = if sockets.iter().any(|(_, n)| !n.starts_with('/')) { lsof(&["-d", "cwd"])? } else { vec![] };
@@ -160,10 +186,30 @@ pub fn parse_lsof(text: &str) -> Vec<(u32, String)> {
         if let Some(p) = line.strip_prefix('p') {
             pid = p.parse().ok();
         } else if let (Some(pid), Some(name)) = (pid, line.strip_prefix('n').filter(|n| !n.is_empty())) {
-            out.push((pid, name.to_string()));
+            out.push((pid, unescape(name)));
         }
     }
     out
+}
+
+/// A name as `lsof` prints it, with its `\\` and `\xNN` (a byte it can't show) undone.
+#[cfg(any(not(target_os = "linux"), test))]
+fn unescape(name: &str) -> String {
+    let (mut out, mut rest) = (vec![], name.as_bytes());
+    let digit = |b: u8| char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    while let [first, tail @ ..] = rest {
+        let (byte, used) = match rest {
+            [b'\\', b'\\', ..] => (b'\\', 2),
+            [b'\\', b'x', a, b, ..] => match (digit(*a), digit(*b)) {
+                (Some(a), Some(b)) => (a * 16 + b, 4),
+                _ => (b'\\', 1),
+            },
+            _ => (*first, 1),
+        };
+        out.push(byte);
+        rest = &tail[used - 1..];
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `ps -o pid= -o ppid= -o etime=` lines; lines that don't parse are skipped.
@@ -289,8 +335,8 @@ mod tests {
     #[test]
     fn finds_this_users_tmux_processes() {
         let ps = "  10   501 tmux\n 11 501 tmux: server\n 12 501 /opt/home brew/bin/tmux\n 13 0 tmux\n\
-                  14 501 tmuxinator\n 15 501 -zsh\n bad\n";
-        assert_eq!(parse_tmux_pids(ps, 501), [10, 11, 12]);
+                  14 501 tmuxinator\n 15 501 -zsh\n bad\n 16 501 -tmux\n";
+        assert_eq!(parse_tmux_pids(ps, 501), [10, 11, 12, 16]);
     }
 
     #[test]
@@ -311,6 +357,40 @@ mod tests {
         let out = "p10\nf6\nn/private/tmp/tmux-501/default\nf7\nn->0x1234\np11\nf6\nn./s.sock\nf8\nn\n";
         let want = [(10, "/private/tmp/tmux-501/default"), (10, "->0x1234"), (11, "./s.sock")];
         assert_eq!(parse_lsof(out), want.map(|(p, n)| (p, n.to_string())));
+    }
+
+    #[test]
+    fn undoes_what_lsof_escapes() {
+        assert_eq!(unescape(r"/w/caf\xc3\xa9/a\\b"), r"/w/café/a\b");
+        assert_eq!(unescape(r"/w/\xzz\"), r"/w/\xzz\", "not an escape: as it is");
+        assert_eq!(unescape("/w/日本"), "/w/日本");
+    }
+
+    /// `ps` naming this test as a tmux server.
+    #[cfg(target_os = "linux")]
+    struct Ps(u32);
+    #[cfg(target_os = "linux")]
+    impl Runner for Ps {
+        fn run(&self, program: &str, _: &[String]) -> Result<crate::adapters::process::Output> {
+            assert_eq!(program, "ps");
+            let stdout = format!("{} {} tmux: server\n1 {} init\n", std::process::id(), self.0, self.0);
+            Ok(crate::adapters::process::Output { success: true, stdout, stderr: String::new() })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_the_sockets_this_process_listens_on() {
+        use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("a b.sock");
+        let _server = UnixListener::bind(&socket).unwrap();
+        // Another program's name that isn't UTF-8 must not hide the rest.
+        let _odd = UnixListener::bind(dir.path().join(std::ffi::OsStr::from_bytes(b"\xff"))).unwrap();
+        let find = |uid| System { runner: Ps(uid) }.tmux_servers().unwrap();
+        let wanted = Server { pid: std::process::id(), socket: socket.to_str().unwrap().into() };
+        assert!(find(crate::adapters::getuid()).contains(&wanted));
+        assert_eq!(find(crate::adapters::getuid() + 1), [], "another user's");
     }
 
     #[test]

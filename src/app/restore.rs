@@ -1,7 +1,7 @@
 //! Restoring: making a plan from a snapshot (or recovered sessions), keeping it for
 //! `sessionsnap apply`, and applying it to the terminal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
@@ -9,13 +9,13 @@ use super::{Ctx, read_open};
 use crate::adapters::agents::Agents;
 use crate::adapters::home_dir;
 use crate::adapters::store::Store;
-use crate::domain::model::{SessionRef, Tab, Workspace, has_control, is_socket_path, parse_ref};
+use crate::domain::model::{SessionRef, Tab, Workspace, has_control, parse_ref};
 use crate::domain::plan::{
-    Action, ApplyStep, Picked, Plan, PlanSource, Selection, build_actions_picked, recovered_workspace, select_picked,
+    Action, ApplyStep, Picked, Placement, Plan, PlanSource, Selection, build_actions_picked, recovered_workspace,
+    select_picked,
 };
-use crate::domain::terminal::TerminalKind;
 use crate::error::{Exit, failure};
-use crate::ports::{LaunchTab, OpenState, SessionInfo, Terminal};
+use crate::ports::{LaunchTab, OpenState, Reopen, SessionInfo, Terminal};
 
 /// Restoring a snapshot (`<name>[@v]`), limited to these workspaces and tabs (none = all).
 pub fn snapshot_source(ctx: &Ctx, snapshot: &str, workspaces: Vec<String>, tabs: Vec<String>) -> Result<PlanSource> {
@@ -49,7 +49,7 @@ pub fn require_terminal(ctx: &Ctx, plan_only: bool) -> Result<()> {
 pub fn prepare(ctx: &Ctx, source: PlanSource, plan_only: bool) -> Result<Plan> {
     require_terminal(ctx, plan_only)?;
     let open = read_open(ctx.terminal.as_ref(), &ctx.agents)?;
-    let mut plan = make_plan(source, &ctx.store, &ctx.agents, &open, ctx.terminal.kind(), ctx.folder_exists)?;
+    let mut plan = make_plan(source, &ctx.store, &ctx.agents, &open, ctx.terminal.as_ref())?;
     plan.warnings.extend(missing_programs(&plan, &ctx.agents));
     plan.warnings.extend(missing_folders(&plan, ctx.folder_exists));
     if !plan.is_empty() {
@@ -145,34 +145,44 @@ pub fn source_workspaces(
     }
 }
 
-/// Settles which tmux server each workspace reopens on: its own, or the default one (None) when
-/// `terminal` isn't tmux, or its server can't be started again because the folder of its socket is
-/// gone (a pipeline's temp folder). Returns each workspace that lost its server, with the reason.
-fn settle_servers(
+/// Settles the tmux server of each workspace that has one, as `terminal` says it can be used now.
+/// Returns how they stand, and why each moved one lost its server.
+fn place(
     workspaces: &mut [Workspace],
-    terminal: TerminalKind,
-    folder_exists: fn(&str) -> bool,
-) -> Vec<(String, String)> {
-    let mut lost = vec![];
-    for w in workspaces {
-        let Some(socket) = w.tmux_socket.take() else { continue };
-        if terminal != TerminalKind::Tmux {
+    open: &OpenState,
+    terminal: &dyn Terminal,
+) -> (Placement, BTreeMap<usize, String>) {
+    let mut placement = Placement::default();
+    let mut lost = BTreeMap::new();
+    for (i, w) in workspaces.iter_mut().enumerate() {
+        let unreadable = |s: &String| open.servers.unreadable.contains(s);
+        let Some(socket) = w.tmux_socket.clone() else {
+            if open.servers.current.as_ref().is_some_and(unreadable) {
+                placement.unreadable.insert(i);
+            }
+            continue;
+        };
+        if unreadable(&socket) {
+            placement.unreadable.insert(i);
             continue;
         }
-        let folder = std::path::Path::new(&socket).parent().map(|p| p.to_string_lossy().into_owned());
-        let why = match folder {
-            _ if !is_socket_path(&socket) => "its tmux server's socket is not a plain absolute path".to_string(),
-            Some(folder) if !folder_exists(&folder) => {
-                format!("the folder of its tmux server's socket, {folder}, is gone")
+        w.tmux_socket = match terminal.reopen_on(&socket) {
+            Reopen::Anywhere => {
+                w.tmux_name = None;
+                None
             }
-            _ => {
-                w.tmux_socket = Some(socket);
-                continue;
+            Reopen::On(socket) => Some(socket),
+            Reopen::Moved { default, why } => {
+                placement.moved.insert(i);
+                lost.insert(i, why);
+                Some(default)
             }
         };
-        lost.push((w.name.clone(), why));
+        if w.tmux_socket.as_ref().is_some_and(unreadable) {
+            placement.unreadable.insert(i);
+        }
     }
-    lost
+    (placement, lost)
 }
 
 pub fn make_plan(
@@ -180,18 +190,17 @@ pub fn make_plan(
     store: &Store,
     agents: &Agents,
     open: &OpenState,
-    terminal: TerminalKind,
-    folder_exists: fn(&str) -> bool,
+    terminal: &dyn Terminal,
 ) -> Result<Plan> {
     let (mut saved, picked, notes) = source_workspaces(&source, store, agents)?;
-    let lost = settle_servers(&mut saved, terminal, folder_exists);
-    let built = build_actions_picked(&saved, open, agents, &picked);
-    let created =
-        |ws: &str| built.actions.iter().any(|a| matches!(a, Action::CreateWorkspace { name, .. } if name == ws));
-    let servers: Vec<String> = lost
-        .into_iter()
-        .filter(|(ws, _)| created(ws))
-        .map(|(ws, why)| format!("{ws}: {why}, so it opens on the default tmux server"))
+    let (placement, lost) = place(&mut saved, open, terminal);
+    let built = build_actions_picked(&saved, open, agents, &picked, &placement);
+    // What couldn't be read may hold sessions this plan opens again.
+    let unread = open.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.clone()).collect();
+    let servers = lost
+        .iter()
+        .filter(|(i, _)| built.opened.contains(i))
+        .map(|(&i, why)| format!("{}: {why}, so it opens on the default tmux server", saved[i].name))
         .collect();
     // The process and a count too: two plans in one millisecond (two processes, or one) differ.
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -203,7 +212,7 @@ pub fn make_plan(
         source,
         actions: built.actions,
         skipped: built.skipped,
-        warnings: [notes, built.warnings, servers].concat(),
+        warnings: [unread, notes, built.warnings, servers].concat(),
     })
 }
 
@@ -217,8 +226,8 @@ pub fn apply_plan(
 ) -> Result<Vec<ApplyStep>> {
     let open = read_open(terminal, agents)?;
     let (mut saved, picked, _) = source_workspaces(&plan.source, store, agents)?;
-    settle_servers(&mut saved, terminal.kind(), folder_exists);
-    let rebuilt = build_actions_picked(&saved, &open, agents, &picked);
+    let (placement, _) = place(&mut saved, &open, terminal);
+    let rebuilt = build_actions_picked(&saved, &open, agents, &picked, &placement);
     if rebuilt.actions != plan.actions {
         return Err(failure(
             Exit::PlanStale,
@@ -237,7 +246,7 @@ pub fn apply_plan(
     let mut steps = vec![];
     for action in &plan.actions {
         match action {
-            Action::CreateWorkspace { name, cwd, tmux_socket, tabs, windows } => {
+            Action::CreateWorkspace { name, cwd, tmux_socket, tmux_name, tabs, windows } => {
                 let mut launches: Vec<LaunchTab> = tabs.iter().map(launch).collect();
                 split_into(&mut launches, windows);
                 steps.push(step(
@@ -246,10 +255,17 @@ pub fn apply_plan(
                         tabs.len(),
                         if tabs.len() == 1 { "" } else { "s" }
                     ),
-                    terminal.create_workspace(name, &existing(cwd), tmux_socket.as_deref(), &launches).map(|_| ()),
+                    terminal
+                        .create_workspace(
+                            tmux_name.as_ref().unwrap_or(name),
+                            &existing(cwd),
+                            tmux_socket.as_deref(),
+                            &launches,
+                        )
+                        .map(|_| ()),
                 ))
             }
-            Action::AddTabs { workspace_ref, workspace_name, tabs } => {
+            Action::AddTabs { workspace_ref, workspace_name, tabs, .. } => {
                 for tab in tabs {
                     steps.push(step(
                         format!("add {} to {workspace_name}", tab.title()),
@@ -339,6 +355,7 @@ mod tests {
             git_branch: None,
             pinned: false,
             tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: id.map(str::to_string),
             tabs,
         }
@@ -369,21 +386,18 @@ mod tests {
         store.save_new("work", "m", Default::default(), saved).unwrap();
         let fake = FakeTerminal::default();
         *fake.state.borrow_mut() = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
             workspaces: vec![open_ws("WA", "Alpha", "/w/a", &[("one", "/w/a", Some(A))])],
         };
         let source = PlanSource::Snapshot { snapshot: "work".into(), version: 1, selection: Selection::default() };
-        let plan =
-            make_plan(source.clone(), &store, &agents, &fake.read_open_state().unwrap(), TerminalKind::Cmux, |_| true)
-                .unwrap();
+        let plan = make_plan(source.clone(), &store, &agents, &fake.read_open_state().unwrap(), &fake).unwrap();
         assert_eq!(plan.tab_count(), 3);
         store.save_plan(&plan).unwrap();
         assert_eq!(store.load_plan(&plan.plan_id).unwrap(), plan);
-        let again =
-            make_plan(source.clone(), &store, &agents, &fake.read_open_state().unwrap(), TerminalKind::Cmux, |_| true)
-                .unwrap();
+        let again = make_plan(source.clone(), &store, &agents, &fake.read_open_state().unwrap(), &fake).unwrap();
         assert_ne!(again.plan_id, plan.plan_id, "two plans in a row get their own id");
         store.save_plan(&again).unwrap();
         assert_eq!(store.load_plan(&again.plan_id).unwrap(), again);
@@ -393,18 +407,14 @@ mod tests {
         let commands: Vec<Option<String>> = fake.launched.borrow().iter().map(|t| t.command.clone()).collect();
         assert_eq!(commands, [Some(format!("claude --resume {B}")), Some(format!("claude --resume {C}")), None]);
         assert_eq!(exit_of(&apply_plan(&plan, &store, &agents, &fake, |_| true).unwrap_err()), Exit::PlanStale);
-        assert!(
-            make_plan(source, &store, &agents, &fake.read_open_state().unwrap(), TerminalKind::Cmux, |_| true)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(make_plan(source, &store, &agents, &fake.read_open_state().unwrap(), &fake).unwrap().is_empty());
     }
 }
 
 #[cfg(test)]
 mod server_tests {
     use super::*;
-    use crate::testing::{FakeTerminal, open_ws};
+    use crate::testing::{DEFAULT_SOCKET, FakeTerminal, open_ws};
 
     fn saved(name: &str, socket: &str) -> Workspace {
         let tab = Tab::Terminal { title: "zsh".into(), cwd: "/w".into(), command: None };
@@ -416,6 +426,7 @@ mod server_tests {
             git_branch: None,
             pinned: false,
             tmux_socket: Some(socket.into()),
+            tmux_name: None,
             cmux_workspace_id: None,
             tabs: vec![tab],
         }
@@ -427,9 +438,13 @@ mod server_tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeTerminal::default();
         fake.name.set(terminal);
-        fake.state.borrow_mut().workspaces = vec![open_ws("1", "main", "/w", &[("zsh", "/w", None)])];
-        let mut ctx = crate::testing::ctx(dir.path(), fake.clone(), true, true, None);
-        ctx.folder_exists = |f| f != "/tmp/gone";
+        let mut main = open_ws("1", "main", "/w", &[("zsh", "/w", None)]);
+        if terminal == "tmux" {
+            main.tmux_socket = Some(DEFAULT_SOCKET.into());
+            fake.state.borrow_mut().servers.current = Some(DEFAULT_SOCKET.into());
+        }
+        fake.state.borrow_mut().workspaces = vec![main];
+        let ctx = crate::testing::ctx(dir.path(), fake.clone(), true, true, None);
         ctx.store.save_new("work", "m", Default::default(), workspaces).unwrap();
         let plan = prepare(&ctx, snapshot_source(&ctx, "work", vec![], vec![]).unwrap(), true).unwrap();
         if !plan.is_empty() {
@@ -449,15 +464,9 @@ mod server_tests {
 
     #[test]
     fn without_its_sockets_folder_it_opens_on_the_default_server_and_the_plan_says_so() {
-        let (warnings, made) = restored("tmux", vec![saved("job", "/tmp/gone/s"), saved("bad", "x\ny")]);
-        assert_eq!(made, [("job".to_string(), None), ("bad".to_string(), None)]);
-        assert_eq!(
-            warnings,
-            [
-                "job: the folder of its tmux server's socket, /tmp/gone, is gone, so it opens on the default tmux server",
-                "bad: its tmux server's socket is not a plain absolute path, so it opens on the default tmux server",
-            ]
-        );
+        let (warnings, made) = restored("tmux", vec![saved("job", "/tmp/gone/s")]);
+        assert_eq!(made, [("job".to_string(), Some(DEFAULT_SOCKET.to_string()))]);
+        assert_eq!(warnings, ["job: its folder is gone, so it opens on the default tmux server"]);
         // Already there under that name: nothing to open, so nothing to warn about.
         assert_eq!(restored("tmux", vec![saved("main", "/tmp/gone/s")]), (vec![], vec![]));
     }
@@ -524,6 +533,7 @@ mod launch_tests {
             cmux_workspace_id: None,
             pinned: false,
             tmux_socket: None,
+            tmux_name: None,
             color: None,
             tabs: vec![agent_tab("claude", "one", "/w/a", A)],
         }];

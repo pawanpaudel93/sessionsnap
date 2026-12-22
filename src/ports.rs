@@ -23,6 +23,28 @@ pub struct OpenState {
     pub workspaces: Vec<OpenWorkspace>,
     /// What could not be read as it should, for the save to note.
     pub warnings: Vec<OpenWarning>,
+    /// tmux: its servers beyond the sessions read. Empty for cmux.
+    pub servers: Servers,
+}
+
+/// What to know about tmux's servers (one per socket) besides their sessions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Servers {
+    /// The socket plain `tmux` uses here: the server this runs in, else the default one.
+    pub current: Option<String>,
+    /// Sockets of servers that run but can't be read: what they hold may still be open.
+    pub unreadable: Vec<String>,
+}
+
+/// Where a workspace saved from a tmux server reopens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reopen {
+    /// The terminal has no servers (cmux).
+    Anywhere,
+    /// On the server at this socket, started again if needed.
+    On(String),
+    /// Its server can't be used, for the reason `why`: on the default server, at `default`.
+    Moved { default: String, why: String },
 }
 
 /// A note about what is open: about one workspace (`save -w` shows only its own), or all.
@@ -43,8 +65,10 @@ pub struct OpenWorkspace {
     pub git_branch: Option<String>,
     /// Pinned to the top of the terminal's workspace list.
     pub pinned: bool,
-    /// tmux: its server's socket, when not the default server's (`Workspace::tmux_socket`).
+    /// tmux: its server's socket, with its folder resolved.
     pub tmux_socket: Option<String>,
+    /// tmux: the session's name, when `name` was numbered (`Workspace::tmux_name`).
+    pub tmux_name: Option<String>,
     pub tabs: Vec<OpenTab>,
     /// tmux: its windows, in order, each with how many of `tabs` it holds and its layout. Empty
     /// for cmux.
@@ -127,8 +151,13 @@ pub trait Terminal {
     fn ensure_running(&self) -> Result<()>;
     /// Open workspaces and tabs: live when the terminal runs, else from what it last saved.
     fn read_open_state(&self) -> Result<OpenState>;
+    /// Where a workspace saved from the tmux server at `socket` reopens.
+    fn reopen_on(&self, socket: &str) -> Reopen {
+        let _ = socket;
+        Reopen::Anywhere
+    }
     /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12"). `tmux_socket`:
-    /// the tmux server to create it on, when not the default one (cmux ignores it).
+    /// the tmux server to create it on; None is the one plain `tmux` uses (cmux ignores it).
     fn create_workspace(&self, name: &str, cwd: &str, tmux_socket: Option<&str>, tabs: &[LaunchTab]) -> Result<String>;
     /// Adds one tab to an open workspace.
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> Result<()>;

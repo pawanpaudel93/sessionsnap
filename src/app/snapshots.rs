@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::Ctx;
 use crate::adapters::store::lock::Lock;
-use crate::domain::capture::{capture, carry_over, merge};
+use crate::domain::capture::{capture, carry_over, keep_unread, merge};
 use crate::domain::diff::{self, Change};
 use crate::domain::edit;
 use crate::domain::model::{Source, Version, Workspace, map_folders, parse_ref, validate_name, validate_new_name};
@@ -58,6 +58,7 @@ pub fn import(
     for w in &mut workspaces {
         w.cmux_workspace_id = None;
         w.tmux_socket = None;
+        w.tmux_name = None;
     }
     let from = format!("{}@{}", imported.snapshot, imported.version);
     let lock = ctx.store.lock(name)?;
@@ -124,7 +125,25 @@ fn save_as(
             // what it wrote moments ago is the state to save.
             let running = !open.live && ctx.terminal.is_running();
             if !open.live && (open.workspaces.is_empty() || (scheduled && !running)) {
-                return Err(failure(Exit::NothingToDo, format!("{terminal} is not running")));
+                // A server that runs but can't be read is worth more than "not running".
+                let why = match open.warnings.first() {
+                    Some(w) if open.workspaces.is_empty() => {
+                        format!("no {terminal} session can be read: {}", w.message)
+                    }
+                    _ => format!("{terminal} is not running"),
+                };
+                return Err(failure(Exit::NothingToDo, why));
+            }
+            // After a reboot another tmux server may be up first: its sessions alone would hide the
+            // ones to bring back behind a newer version.
+            let current = open.servers.current.clone();
+            let was_here = |w: &Workspace| w.tmux_socket.is_none() || w.tmux_socket == current;
+            if scheduled
+                && current.is_some()
+                && !open.workspaces.iter().any(|w| w.tmux_socket == current)
+                && previous.as_ref().is_some_and(|p| p.workspaces.iter().any(was_here))
+            {
+                return Err(failure(Exit::NothingToDo, "the default tmux server is not running"));
             }
             if scheduled && open.workspaces.is_empty() {
                 return Err(failure(Exit::NothingToDo, format!("{terminal} shows no workspaces")));
@@ -148,8 +167,18 @@ fn save_as(
             }
             live = Some(crate::domain::capture::seen(&open, &ctx.agents, &captured));
             let workspaces = match &previous {
-                Some(p) if !only.is_empty() => merge(&p.workspaces, carry_over(&p.workspaces, captured)),
-                Some(p) => carry_over(&p.workspaces, captured),
+                Some(p) if !only.is_empty() => {
+                    let captured = carry_over(&p.workspaces, captured, current.as_deref());
+                    merge(&p.workspaces, captured, current.as_deref())
+                }
+                Some(p) => {
+                    let captured = carry_over(&p.workspaces, captured, current.as_deref());
+                    let (all, kept) = keep_unread(&p.workspaces, captured, &open.servers);
+                    let kept =
+                        kept.iter().map(|w| format!("{w}: its tmux server can't be read, so it stays as it was"));
+                    notes.extend(kept);
+                    all
+                }
                 None => captured,
             };
             let kind = if scheduled { super::schedule::SCHEDULED } else { "live" };
@@ -239,7 +268,7 @@ pub fn commit(
     }
     if let Some(p) = previous
         && !force
-        && p.workspaces == workspaces
+        && (p.workspaces == workspaces || crate::domain::model::only_adds_servers(&p.workspaces, &workspaces))
     {
         return Ok(Commit::Unchanged { snapshot: p.snapshot.clone(), version: p.version });
     }

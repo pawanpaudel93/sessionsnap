@@ -136,6 +136,7 @@ pub fn join(tree: Vec<TreeWorkspace>, file: &[FileWorkspace]) -> (Vec<OpenWorksp
                 git_branch: fw.and_then(|f| f.git_branch.clone()),
                 pinned: fw.is_some_and(|f| f.pinned),
                 tmux_socket: None,
+                tmux_name: None,
                 tabs,
             }
         })
@@ -160,6 +161,7 @@ pub fn from_file(file: &[FileWorkspace]) -> Vec<OpenWorkspace> {
             git_branch: f.git_branch.clone(),
             pinned: f.pinned,
             tmux_socket: None,
+            tmux_name: None,
             tabs: f
                 .panels
                 .iter()

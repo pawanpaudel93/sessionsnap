@@ -12,7 +12,8 @@ histories are read); 14 more agents are resumed with cmux's documented commands,
 without flags (`sessionsnap agents --json` lists them). Inside tmux it saves and restores tmux
 sessions instead (it uses the terminal it runs in; `--terminal cmux|tmux` picks one); there, a pane whose agent session can't be told
 is saved as a plain tab, and `save` says so. Sessions on every tmux server of the user are read (`tmux -S`,
-`-L`, another `TMUX_TMPDIR`); one not on the default server has a `tmuxSocket`, and is restored on that server.
+`-L`, another `TMUX_TMPDIR`), each with its server's `tmuxSocket`, and restored on that server. A server that
+can't be read is named in the `warnings` of `open`, `save` and plans: tell the user.
 
 ## Rules
 

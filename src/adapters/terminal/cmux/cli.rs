@@ -127,6 +127,7 @@ impl<R: Runner> Terminal for CmuxCli<R> {
                 )
             })?;
             return Ok(OpenState {
+                servers: Default::default(),
                 live: false,
                 state_version: Some(version),
                 workspaces: tree::from_file(&file),
@@ -150,7 +151,7 @@ impl<R: Runner> Terminal for CmuxCli<R> {
         if let Some(warning) = warning {
             eprintln!("sessionsnap: {warning}");
         }
-        Ok(OpenState { live: true, state_version: Some(version), workspaces, warnings: vec![] })
+        Ok(OpenState { live: true, state_version: Some(version), workspaces, ..Default::default() })
     }
 
     fn create_workspace(

@@ -274,6 +274,11 @@ function tilde(p) { return (p || "").replace(/^\/Users\/[^/]+(?=\/|$)/, "~"); }
 // A folder for display: `~` for the home folder, cut at the start when it is too long (the `path`
 // class), so the project folder at its end stays in view; the marks keep "~/" at the start.
 function pathText(p) { return `\u200e${tilde(p)}\u200e`; }
+// The tmux server a workspace is on, when it isn't the usual one: " · tmux server <socket>".
+function onServer(w) {
+  const socket = w.tmuxSocket;
+  return !socket || /^(\/private)?\/tmp\/tmux-\d+\/default$/.test(socket) ? "" : ` · tmux server ${tilde(socket)}`;
+}
 // A tab's folder relative to its workspace's: "" when the same.
 function relPath(cwd, base) {
   if (!cwd || cwd === base) return "";
@@ -756,6 +761,7 @@ function editWorkspace(name, w, wi, names) {
       h("div", { class: "row" }, title, h("span", { class: "pill" }, w.tabs.length)),
       h("div", { class: "sub" },
         h("span", { class: "mono muted ellipsis path", title: w.cwd }, pathText(w.cwd)),
+        onServer(w) ? h("span", { class: "mono faint ellipsis", title: w.tmuxSocket }, onServer(w)) : null,
         w.gitBranch ? h("span", { class: "branch mono faint ellipsis", title: `git branch ${w.gitBranch}` }, icon("branch"), w.gitBranch) : null)),
     h("div", { class: "actions" },
       iconButton("pencil", "Rename workspace", () => title.startEdit()),
@@ -927,7 +933,7 @@ function addWorkspace(name, have) {
         return r.result.workspaces
           .filter((w) => !have.has(w.name))
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
-          .map((w) => ({ label: w.name, sub: plural(w.tabs.length, "tab"), pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
+          .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
       }, { immediate: true, emptyNote: `Every workspace open in ${TERMINAL} is already in this snapshot.` });
       slot.replaceChildren(p);
       p.focusInput();
@@ -1182,7 +1188,7 @@ async function renderRestore(name) {
     label(expanded.has(key));
     return h("div", { class: "ws" },
       h("div", { class: "ws-head" }, toggle,
-        h("label", { class: "grow" }, wsBox, h("span", { class: "name ellipsis" }, w.name)),
+        h("label", { class: "grow" }, wsBox, h("span", { class: "name ellipsis", title: onServer(w) ? w.tmuxSocket : null }, w.name, onServer(w))),
         h("span", { class: "pill" }, w.tabs.length)),
       bodyEl);
   });
@@ -1250,7 +1256,7 @@ function renderPlan(r, remake) {
     h("h2", {}, "This will open"),
     h("div", {}, plan.actions.map((a) => h("div", { class: "group" },
       h("div", { class: "row" }, icon(a.action === "create-workspace" ? "plus" : "chevron"),
-        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name), a.tmuxSocket ? ` on tmux server ${a.tmuxSocket}` : null) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName))),
+        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name), onServer(a)) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName), onServer(a))),
       h("ul", {}, a.tabs.map((t) => h("li", { class: "ellipsis" }, t.title, t.type !== "agent" && t.command ? h("span", { class: "mono" }, `  runs: ${t.command}`) : null)))))),
     plan.skipped.length
       ? h("details", {}, h("summary", {}, `${plan.skipped.length} already open or skipped`),

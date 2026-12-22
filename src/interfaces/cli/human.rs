@@ -17,6 +17,12 @@ fn tilde(path: &str) -> String {
     }
 }
 
+/// "tmux server <socket>" after `before`, when it isn't the usual one.
+pub fn server(socket: &Option<String>, before: &str) -> String {
+    let other = crate::domain::model::other_server(socket.as_deref());
+    other.map(|s| format!("{before}tmux server {}", tilde(s))).unwrap_or_default()
+}
+
 /// "1 tab", "3 tabs".
 pub fn count(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
@@ -136,7 +142,8 @@ pub fn show(v: &Version, warnings: &[String]) -> String {
         v.workspaces.iter().flat_map(|w| &w.tabs).map(|t| tab_kind(t).chars().count()).max().unwrap_or(0).max(6);
     let mut s = format!("{} v{} · {} · {}\n", v.snapshot, v.version, v.created_at, v.message);
     for w in &v.workspaces {
-        s.push_str(&format!("\n{} ({})  {}\n", w.name, count(w.tabs.len(), "tab"), tilde(&w.cwd)));
+        let server = server(&w.tmux_socket, "  ");
+        s.push_str(&format!("\n{} ({})  {}{server}\n", w.name, count(w.tabs.len(), "tab"), tilde(&w.cwd)));
         for (i, t) in w.tabs.iter().enumerate() {
             s.push_str(&format!("  #{:<3} {:<width$}  {}\n", i + 1, tab_kind(t), t.title()));
         }
@@ -198,12 +205,12 @@ pub fn plan(p: &crate::domain::plan::Plan) -> String {
     for action in &p.actions {
         match action {
             Action::CreateWorkspace { name, tabs, tmux_socket, .. } => {
-                let server = tmux_socket.as_ref().map(|s| format!(" on tmux server {s}")).unwrap_or_default();
+                let server = server(tmux_socket, " on ");
                 s.push_str(&format!("+ create workspace {name} ({}){server}\n", count(tabs.len(), "tab")));
                 tabs.iter().for_each(|t| s.push_str(&tab(t)));
             }
-            Action::AddTabs { workspace_name, tabs, .. } => {
-                s.push_str(&format!("~ add to {workspace_name}:\n"));
+            Action::AddTabs { workspace_name, tabs, tmux_socket, .. } => {
+                s.push_str(&format!("~ add to {workspace_name}{}:\n", server(tmux_socket, " on ")));
                 tabs.iter().for_each(|t| s.push_str(&tab(t)));
             }
         }

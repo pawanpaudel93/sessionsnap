@@ -203,6 +203,7 @@ mod tests {
 
     fn state(tabs: Vec<OpenTab>) -> OpenState {
         OpenState {
+            servers: Default::default(),
             live: true,
             workspaces: vec![OpenWorkspace {
                 windows: vec![],
@@ -213,6 +214,7 @@ mod tests {
                 git_branch: None,
                 pinned: false,
                 tmux_socket: None,
+                tmux_name: None,
                 tabs,
             }],
             ..Default::default()

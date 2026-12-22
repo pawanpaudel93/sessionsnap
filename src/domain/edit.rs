@@ -169,6 +169,8 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
                 return Err(failure(Exit::Refused, format!("the snapshot already has a workspace named '{to}'")));
             }
             ws[i].name = to.to_string();
+            // The name asked for is the session's too, not only this snapshot's.
+            ws[i].tmux_name = None;
         }
         Op::WsColor { ws: w, color } => {
             let i = find_ws(ws, w)?;
@@ -400,6 +402,7 @@ mod tests {
                 git_branch: None,
                 pinned: false,
                 tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![
                     agent_tab("claude", "one", "/w/a", A),
@@ -414,6 +417,7 @@ mod tests {
                 git_branch: None,
                 pinned: false,
                 tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![agent_tab("claude", "two", "/w/b", B)],
             },
@@ -623,11 +627,13 @@ mod tests {
                 git_branch: None,
                 pinned: false,
                 tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![],
             }],
         });
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),

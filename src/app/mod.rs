@@ -87,10 +87,14 @@ struct Detected {
     chosen: std::cell::OnceCell<TerminalKind>,
 }
 
+/// Outside both terminals, whether tmux sessions on a socket of their own pick tmux. Not on macOS,
+/// where that is more likely cmux not started yet: it is opened for a restore.
+const ANY_SERVER: bool = !cfg!(target_os = "macos");
+
 impl Detected {
     fn get(&self) -> &dyn Terminal {
         let kind = *self.chosen.get_or_init(|| {
-            terminal_for(self.asked, self.inside, || self.cmux.is_running(), || self.tmux.has_sessions())
+            terminal_for(self.asked, self.inside, || self.cmux.is_running(), || self.tmux.has_sessions(ANY_SERVER))
         });
         match kind {
             TerminalKind::Cmux => &self.cmux,
@@ -126,6 +130,9 @@ impl Terminal for Detected {
     }
     fn read_open_state(&self) -> anyhow::Result<OpenState> {
         self.get().read_open_state()
+    }
+    fn reopen_on(&self, socket: &str) -> crate::ports::Reopen {
+        self.get().reopen_on(socket)
     }
     fn create_workspace(
         &self,

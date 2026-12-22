@@ -19,8 +19,9 @@ Only the latest release gets security fixes. Run `sessionsnap update` to get it.
 
 ## Scope
 
-sessionsnap turns snapshot files into commands typed into cmux, so the most important area is
+sessionsnap turns snapshot files into commands typed into cmux or tmux, so the most important area is
 anything that could make a restore run something other than the saved agent or command: quoting,
-validation of session IDs and flags, and control characters. The README's
+validation of session IDs and flags, control characters, and which tmux server is connected to (only
+this user's own). The README's
 [Security](README.md#security) section lists the current safeguards. The web UI listens on
 localhost only and needs a per-run key; a way around either is in scope too.

@@ -33,9 +33,12 @@ pub enum Action {
     CreateWorkspace {
         name: String,
         cwd: String,
-        /// tmux: the server to create it on, when not the default one (`Workspace::tmux_socket`).
+        /// tmux: the server to create it on (`Workspace::tmux_socket`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tmux_socket: Option<String>,
+        /// tmux: the session's name, when not `name` (`Workspace::tmux_name`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_name: Option<String>,
         tabs: Vec<Tab>,
         /// tmux: its split windows, when every saved tab is opened (`Workspace::windows`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -44,6 +47,9 @@ pub enum Action {
     AddTabs {
         workspace_ref: String,
         workspace_name: String,
+        /// tmux: the server it is on, for showing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_socket: Option<String>,
         tabs: Vec<Tab>,
     },
 }
@@ -74,8 +80,19 @@ impl Plan {
     }
 }
 
+/// How the tmux servers of the saved workspaces are now, by the workspace's position.
+#[derive(Debug, Default)]
+pub struct Placement {
+    /// Its server can't be used, so it goes on the default one (its `tmux_socket` says so already).
+    pub moved: BTreeSet<usize>,
+    /// Its server runs but can't be read: it may still be open there.
+    pub unreadable: BTreeSet<usize>,
+}
+
 #[derive(Debug, Default)]
 pub struct Built {
+    /// The saved workspaces an action opens something of.
+    pub opened: BTreeSet<usize>,
     pub actions: Vec<Action>,
     pub skipped: Vec<String>,
     pub warnings: Vec<String>,
@@ -179,6 +196,7 @@ pub fn recovered_workspace(
         git_branch: None,
         pinned: false,
         tmux_socket: None,
+        tmux_name: None,
         cmux_workspace_id: None,
         tabs,
     };
@@ -198,21 +216,30 @@ pub fn recovered_workspace(
 ///   the tab is in `picked` (named with `--tab`): then it is added, as a plain shell when it can't
 ///   be resumed. Unmatched workspaces are created.
 pub fn build_actions(saved: &[Workspace], open: &OpenState, agents: &dyn AgentCatalog) -> Built {
-    build_actions_picked(saved, open, agents, &Picked::new())
+    build_actions_picked(saved, open, agents, &Picked::new(), &Placement::default())
 }
 
-/// `build_actions`, adding the `picked` tabs to open workspaces too.
+/// `build_actions`, adding the `picked` tabs to open workspaces too, and with the state of the
+/// workspaces' tmux servers: one that may still be open on a server that can't be read is not opened
+/// again (its agents would run twice).
 pub fn build_actions_picked(
     saved: &[Workspace],
     open: &OpenState,
     agents: &dyn AgentCatalog,
     picked: &Picked,
+    placement: &Placement,
 ) -> Built {
     let open_sessions = open.open_sessions();
     let mut planned: HashSet<SessionRef> = HashSet::new();
     let mut b = Built::default();
     for (wi, ws) in saved.iter().enumerate() {
-        let live = match_workspace(ws, open);
+        if placement.unreadable.contains(&wi) {
+            let why = "its tmux server runs but can't be read";
+            b.skipped.extend(ws.tabs.iter().map(|t| format!("{} › {}: {why}", ws.name, t.title())));
+            b.warnings.push(format!("{}: {why}, so it is not opened again: it may still be open there", ws.name));
+            continue;
+        }
+        let live = match_workspace(ws, open, placement.moved.contains(&wi));
         let mut pending: Vec<(Tab, bool)> = vec![];
         for (ti, tab) in ws.tabs.iter().enumerate() {
             let is_picked = picked.contains(&(wi, ti));
@@ -276,9 +303,11 @@ pub fn build_actions_picked(
                     }
                 }
                 if !tabs.is_empty() {
+                    b.opened.insert(wi);
                     b.actions.push(Action::AddTabs {
                         workspace_ref: live.reference.clone().unwrap_or_default(),
                         workspace_name: live.name.clone(),
+                        tmux_socket: live.tmux_socket.clone(),
                         tabs,
                     });
                 }
@@ -286,10 +315,12 @@ pub fn build_actions_picked(
             None => {
                 // Split windows only when every saved tab opens: otherwise the panes don't line up.
                 let windows = ws.split_windows().filter(|_| pending.len() == ws.tabs.len()).unwrap_or_default();
+                b.opened.insert(wi);
                 b.actions.push(Action::CreateWorkspace {
                     name: ws.name.clone(),
                     cwd: ws.cwd.clone(),
                     tmux_socket: ws.tmux_socket.clone(),
+                    tmux_name: ws.tmux_name.clone(),
                     tabs: pending.into_iter().map(|(t, _)| t).collect(),
                     windows: windows.to_vec(),
                 })
@@ -305,11 +336,17 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
 }
 
 /// The open workspace a saved one corresponds to: same terminal ID, else the one holding most of
-/// its agent sessions, else the same name on the same tmux server. Only live workspaces (with a ref) count.
-fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState) -> Option<&'a OpenWorkspace> {
+/// its agent sessions, else the same name on the same tmux server. Only live workspaces (with a ref)
+/// count. One `moved` to the default server has no name there yet: a namesake is another session, so
+/// its agents are never added to it (its shells alone are not opened twice).
+fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
     if let Some(id) = &ws.cmux_workspace_id
-        && let Some(w) = live.iter().copied().find(|w| &w.id == id)
+        // 0.2.1 and older saved IDs on other tmux servers without the server's process.
+        && let Some(w) = live.iter().copied().find(|w| {
+            &w.id == id
+                || (ws.tmux_socket.is_none() && w.id.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
+        })
     {
         return Some(w);
     }
@@ -326,7 +363,16 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState) -> Option<&'a OpenWo
     if let Some((w, _)) = best {
         return Some(w);
     }
-    live.into_iter().find(|w| w.tmux_socket == ws.tmux_socket && w.name.eq_ignore_ascii_case(&ws.name))
+    if moved && !sessions.is_empty() {
+        return None;
+    }
+    // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
+    let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
+    let name = |w: &'a OpenWorkspace| w.tmux_name.as_deref().unwrap_or(&w.name);
+    let here = || live.iter().copied().filter(|w| w.tmux_socket.as_ref() == server);
+    here()
+        .find(|w| name(w) == ws.session_name())
+        .or_else(|| here().find(|w| name(w).eq_ignore_ascii_case(ws.session_name())))
 }
 
 #[cfg(test)]
@@ -354,6 +400,7 @@ mod tests {
             git_branch: None,
             pinned: false,
             tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: id.map(str::to_string),
             tabs,
         }
@@ -378,6 +425,7 @@ mod tests {
 
     fn alpha_with_one_open() -> OpenState {
         OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
@@ -393,12 +441,14 @@ mod tests {
             b.actions,
             vec![
                 Action::AddTabs {
+                    tmux_socket: None,
                     workspace_ref: "workspace:WA".into(),
                     workspace_name: "Alpha".into(),
                     tabs: vec![claude_tab("two", "/w/a", B)]
                 },
                 Action::CreateWorkspace {
                     tmux_socket: None,
+                    tmux_name: None,
                     windows: vec![],
                     name: "Gamma".into(),
                     cwd: "/w/c".into(),
@@ -406,6 +456,7 @@ mod tests {
                 },
                 Action::CreateWorkspace {
                     tmux_socket: None,
+                    tmux_name: None,
                     windows: vec![],
                     name: "Delta".into(),
                     cwd: "/w/d".into(),
@@ -456,6 +507,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::AddTabs {
+                tmux_socket: None,
                 workspace_ref: "workspace:WA".into(),
                 workspace_name: "Alpha".into(),
                 tabs: vec![agent_tab("codex", "uno", "/w/a", A)],
@@ -493,6 +545,7 @@ mod tests {
             b.actions,
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
+                tmux_name: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -541,6 +594,7 @@ mod tests {
             b.actions,
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
+                tmux_name: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -589,6 +643,7 @@ mod tests {
             b.actions,
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
+                tmux_name: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -606,6 +661,7 @@ mod tests {
         );
         // Into an open workspace they are skipped, with the reason.
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: None,
@@ -625,6 +681,7 @@ mod tests {
         ws[0].cmux_workspace_id = None;
         ws[0].name = "Old name".into();
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: None,
@@ -634,6 +691,7 @@ mod tests {
         assert_eq!(
             b.actions,
             vec![Action::AddTabs {
+                tmux_socket: None,
                 workspace_ref: "workspace:X9".into(),
                 workspace_name: "New name".into(),
                 tabs: vec![claude_tab("two", "/w/a", B)],
@@ -651,6 +709,7 @@ mod tests {
             b.actions,
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
+                tmux_name: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -693,10 +752,17 @@ mod tests {
         let b = build_actions(std::slice::from_ref(&alpha), &alpha_with_one_open(), &history);
         assert!(b.actions.is_empty(), "{:?}", b.actions);
         assert_eq!(b.skipped.len(), 2, "{:?}", b.skipped);
-        let b = build_actions_picked(&[alpha], &alpha_with_one_open(), &history, &Picked::from([(0, 1)]));
+        let b = build_actions_picked(
+            &[alpha],
+            &alpha_with_one_open(),
+            &history,
+            &Picked::from([(0, 1)]),
+            &Placement::default(),
+        );
         assert_eq!(
             b.actions,
             vec![Action::AddTabs {
+                tmux_socket: None,
                 workspace_ref: "workspace:WA".into(),
                 workspace_name: "Alpha".into(),
                 tabs: vec![zsh]
@@ -711,10 +777,17 @@ mod tests {
         let history = history();
         let alpha =
             workspace("Alpha", "/w/a", Some("WA"), vec![claude_tab("one", "/w/a", A), claude_tab("lost", "/w/a", D)]);
-        let b = build_actions_picked(&[alpha], &alpha_with_one_open(), &history, &Picked::from([(0, 0), (0, 1)]));
+        let b = build_actions_picked(
+            &[alpha],
+            &alpha_with_one_open(),
+            &history,
+            &Picked::from([(0, 0), (0, 1)]),
+            &Placement::default(),
+        );
         assert_eq!(
             b.actions,
             vec![Action::AddTabs {
+                tmux_socket: None,
                 workspace_ref: "workspace:WA".into(),
                 workspace_name: "Alpha".into(),
                 tabs: vec![Tab::Terminal { title: "lost".into(), cwd: "/w/a".into(), command: None }]

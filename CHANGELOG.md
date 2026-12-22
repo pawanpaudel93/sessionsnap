@@ -11,13 +11,21 @@ All notable changes to sessionsnap are listed here. The format follows
 - tmux: sessions on every tmux server you run are found, not only the default one's: servers
   started with `tmux -S <path>`, `tmux -L <name>` or another `TMUX_TMPDIR` (a pipeline's, say).
   Each session is saved with its server's socket (`tmuxSocket`) and restored on that server, or on
-  the default one, with a warning in the plan, when the folder of its socket is gone. `open` shows
-  the server too.
+  the default one, with a warning in the plan, when that socket can't be used (its folder is gone,
+  or another user could change it). `open`, `show`, plans and the web UI name the server when it
+  isn't the usual one. Snapshots saved before this restore as they did.
+- tmux: sessions with the same name on two servers are told apart: the second is `main (2)`, and is
+  restored on its server as `main`.
+- `SESSIONSNAP_TMUX_SERVERS=current` reads only the server plain `tmux` uses, as before.
 
 ### Fixed
 
 - tmux: an agent session open on another tmux server counts as open, so `recent` no longer lists it
-  and a restore no longer resumes it a second time.
+  and a restore no longer resumes it a second time. One on a server that runs but can't be read
+  isn't resumed either; the plan names the server.
+- tmux: an agent that tmux runs directly (`tmux new-session 'claude …'`), with no shell, is found.
+- tmux: an automatic snapshot is skipped while the default server is down and only others run (after
+  a reboot, say), instead of saving a version without its sessions.
 
 ## [0.2.1] - 2026-11-12
 

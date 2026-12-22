@@ -11,7 +11,12 @@ use crate::adapters::agents::{Agents, registry};
 use crate::adapters::store::Store;
 use crate::app::Ctx;
 use crate::domain::model::Tab;
-use crate::ports::{AgentRef, LaunchTab, OpenState, OpenTab, OpenWorkspace, SessionHistory, SessionInfo, Terminal};
+use crate::ports::{
+    AgentRef, LaunchTab, OpenState, OpenTab, OpenWorkspace, Reopen, SessionHistory, SessionInfo, Terminal,
+};
+
+/// The socket of the default tmux server.
+pub const DEFAULT_SOCKET: &str = "/tmp/tmux-501/default";
 
 pub const A: &str = "11111111-1111-4111-8111-111111111111";
 pub const B: &str = "22222222-2222-4222-8222-222222222222";
@@ -155,6 +160,7 @@ pub fn open_ws(id: &str, name: &str, cwd: &str, tabs: &[(&str, &str, Option<&str
         git_branch: None,
         pinned: false,
         tmux_socket: None,
+        tmux_name: None,
         tabs: tabs
             .iter()
             .enumerate()
@@ -275,6 +281,17 @@ impl Terminal for FakeTerminal {
 
     fn read_open_state(&self) -> anyhow::Result<OpenState> {
         Ok(self.state.borrow().clone())
+    }
+
+    /// As tmux: a server in `/tmp/gone` can't be used.
+    fn reopen_on(&self, socket: &str) -> Reopen {
+        match self.kind() {
+            crate::domain::terminal::TerminalKind::Cmux => Reopen::Anywhere,
+            _ if socket.starts_with("/tmp/gone/") => {
+                Reopen::Moved { default: DEFAULT_SOCKET.into(), why: "its folder is gone".into() }
+            }
+            _ => Reopen::On(socket.into()),
+        }
     }
 
     fn create_workspace(

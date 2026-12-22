@@ -1,7 +1,7 @@
 use anyhow::Result;
 
-use crate::domain::model::{Tab, Workspace, find_by_name, has_control};
-use crate::ports::{AgentCatalog, OpenState, OpenTab, OpenWorkspace};
+use crate::domain::model::{Tab, Workspace, find_by_name, has_control, unique_name};
+use crate::ports::{AgentCatalog, OpenState, OpenTab, OpenWorkspace, Servers};
 
 /// Turns open workspaces (all, or those named in `only`) into snapshot workspaces, with notes on
 /// what was left out. Agent tabs take their title from the agent's session history when it has
@@ -34,25 +34,13 @@ pub fn capture(open: &OpenState, agents: &dyn AgentCatalog, only: &[String]) -> 
                 git_branch: w.git_branch.clone(),
                 pinned: w.pinned,
                 tmux_socket: w.tmux_socket.clone(),
+                tmux_name: w.tmux_name.clone(),
                 cmux_workspace_id: Some(w.id.clone()),
                 tabs,
             }
         })
         .collect();
     Ok((workspaces, notes))
-}
-
-/// Non-empty and unique (case-insensitive) within one capture: "workspace", "Alpha", "Alpha (2)", …
-fn unique_name(name: &str, used: &mut Vec<String>) -> String {
-    let base = if name.trim().is_empty() { "workspace" } else { name };
-    let mut candidate = base.to_string();
-    let mut n = 2;
-    while used.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
-        candidate = format!("{base} ({n})");
-        n += 1;
-    }
-    used.push(candidate.clone());
-    candidate
 }
 
 /// An agent tab keeps only the flags its agent allows (see `AgentCatalog::check_flags`; an agent
@@ -125,6 +113,7 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
             git_branch: None,
             pinned: false,
             tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: None,
             tabs,
         });
@@ -132,28 +121,97 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
     out
 }
 
-/// Replaces same-named workspaces of `base` with `captured` (keeping their color); appends new ones.
-pub fn merge(base: &[Workspace], captured: Vec<Workspace>) -> Vec<Workspace> {
+/// Replaces the workspaces of `base` that `captured` are (`Workspace::is_same_as`), keeping their
+/// color; appends new ones, numbered when another tmux server's session has the name.
+pub fn merge(base: &[Workspace], captured: Vec<Workspace>, current: Option<&str>) -> Vec<Workspace> {
     let mut out = base.to_vec();
     for mut ws in captured {
-        match out.iter().position(|b| b.name.eq_ignore_ascii_case(&ws.name)) {
+        match out.iter().position(|b| b.is_same_as(&ws, current)) {
             Some(i) => {
                 ws.color = out[i].color.take().or(ws.color);
+                name_as(&mut ws, out[i].name.clone());
                 out[i] = ws;
             }
-            None => out.push(ws),
+            None => {
+                let mut used = out.iter().map(|w| w.name.clone()).collect();
+                let name = unique_name(ws.session_name(), &mut used);
+                name_as(&mut ws, name);
+                out.push(ws);
+            }
         }
     }
     out
 }
 
-/// For a full save: keeps what cmux cannot tell us from the previous version's same-named workspace
-/// (its color, and the command of a terminal tab with the same folder and title).
-pub fn carry_over(previous: &[Workspace], captured: Vec<Workspace>) -> Vec<Workspace> {
+/// Names `ws` in the snapshot, keeping its tmux session's name when that differs.
+fn name_as(ws: &mut Workspace, name: String) {
+    let session = std::mem::replace(&mut ws.name, name);
+    let session = ws.tmux_name.take().unwrap_or(session);
+    ws.tmux_name = (ws.tmux_socket.is_some() && session != ws.name).then_some(session);
+}
+
+/// Gives sessions that were in `previous` the name they had there, so "main (2)" stays that when
+/// the other server's `main` closes; the rest are numbered around them.
+fn keep_names(previous: &[Workspace], captured: &mut [Workspace], current: Option<&str>) {
+    if captured.iter().all(|w| w.tmux_socket.is_none()) {
+        return;
+    }
+    let mut used: Vec<String> = vec![];
+    let mut kept = vec![false; captured.len()];
+    for (ws, kept) in captured.iter_mut().zip(&mut kept) {
+        let had = previous.iter().find(|p| p.is_same_as(ws, current)).map(|p| p.name.clone());
+        if let Some(name) = had.filter(|n| !used.iter().any(|u| u.eq_ignore_ascii_case(n))) {
+            used.push(name.clone());
+            name_as(ws, name);
+            *kept = true;
+        }
+    }
+    for (ws, _) in captured.iter_mut().zip(kept).filter(|(_, kept)| !kept) {
+        let name = unique_name(ws.session_name(), &mut used);
+        name_as(ws, name);
+    }
+}
+
+/// For a full save: `workspaces` with those of `previous` on a tmux server that runs but can't be
+/// read now, where they were: leaving them out would save them as closed. Returns
+/// their names too.
+pub fn keep_unread(
+    previous: &[Workspace],
+    mut workspaces: Vec<Workspace>,
+    servers: &Servers,
+) -> (Vec<Workspace>, Vec<String>) {
+    let unread = |w: &Workspace| {
+        w.tmux_socket.as_ref().or(servers.current.as_ref()).is_some_and(|s| servers.unreadable.contains(s))
+    };
+    let mut kept: Vec<String> = vec![];
+    for (i, p) in previous.iter().enumerate() {
+        if unread(p) {
+            kept.push(p.name.clone());
+            workspaces.insert(i.min(workspaces.len()), p.clone());
+        }
+    }
+    // A new session may have taken a kept one's name.
+    let mut used = kept.clone();
+    for w in &mut workspaces {
+        if !unread(w) {
+            let name = unique_name(&w.name, &mut used);
+            if name != w.name {
+                name_as(w, name);
+            }
+        }
+    }
+    (workspaces, kept)
+}
+
+/// Keeps what the terminal cannot tell us from the same workspace in the previous version
+/// (`Workspace::is_same_as`): its color, its name there, and the command of a terminal tab with the
+/// same folder and title.
+pub fn carry_over(previous: &[Workspace], mut captured: Vec<Workspace>, current: Option<&str>) -> Vec<Workspace> {
+    keep_names(previous, &mut captured, current);
     captured
         .into_iter()
         .map(|mut ws| {
-            let Some(prev) = previous.iter().find(|p| p.name.eq_ignore_ascii_case(&ws.name)) else {
+            let Some(prev) = previous.iter().find(|p| p.is_same_as(&ws, current)) else {
                 return ws;
             };
             if ws.color.is_none() {
@@ -180,6 +238,7 @@ mod tests {
 
     fn open_state() -> OpenState {
         OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
@@ -485,6 +544,7 @@ mod tests {
     fn workspace_named_sessionsnap_is_captured() {
         let history = agents(vec![]);
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
@@ -498,6 +558,7 @@ mod tests {
     fn captured_names_are_unique() {
         let history = agents(vec![]);
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
@@ -519,7 +580,7 @@ mod tests {
         prev[0].color = Some("blue".into());
         prev[0].tabs[1] = Tab::Terminal { title: "zsh".into(), cwd: "/w/a".into(), command: Some("make dev".into()) };
         let fresh = capture(&open_state(), &history, &[]).unwrap().0;
-        let out = carry_over(&prev, fresh);
+        let out = carry_over(&prev, fresh, None);
         assert_eq!(out[0].color.as_deref(), Some("blue"));
         assert_eq!(
             out[0].tabs[1],
@@ -537,7 +598,7 @@ mod tests {
         base[1].color = Some("blue".into());
         let mut changed = only_beta;
         changed[0].cwd = "/w/b2".into();
-        let merged = merge(&base, changed);
+        let merged = merge(&base, changed, None);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].cwd, "/w/b2");
         assert_eq!(merged[1].color.as_deref(), Some("blue"));

@@ -83,7 +83,7 @@ pub fn diff(a: &[Workspace], b: &[Workspace]) -> Vec<Change> {
             (o.git_branch != w.git_branch, "branch"),
             (o.color != w.color, "color"),
             (o.pinned != w.pinned, "pinned"),
-            (o.tmux_socket != w.tmux_socket, "tmux server"),
+            (o.tmux_socket.is_some() && o.tmux_socket != w.tmux_socket, "tmux server"),
         ]
         .into_iter()
         .filter_map(|(changed, name)| changed.then_some(name))
@@ -186,6 +186,7 @@ mod tests {
             git_branch: None,
             pinned: false,
             tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: None,
             tabs,
         }

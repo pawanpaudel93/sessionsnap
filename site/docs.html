@@ -299,8 +299,10 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               Every tmux server you run is read, also those started with
               <code translate="no">tmux -S</code>, <code translate="no">tmux -L</code> or another
               <code translate="no">TMUX_TMPDIR</code>. A session on one of them is restored on that
-              server; when the folder of its socket is gone, the plan says so and the session opens on
-              the default server.
+              server; when its socket can't be used (its folder is gone, or another user could change
+              it), the plan says why and the session opens on the default server.
+              <code translate="no">SESSIONSNAP_TMUX_SERVERS=current</code> reads only the server plain
+              <code translate="no">tmux</code> uses.
             </p>
             <p>
               tmux doesn't say which agent runs in a pane, so sessionsnap looks under the pane's shell

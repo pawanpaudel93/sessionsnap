@@ -42,8 +42,9 @@ The web UI speaks the CLI's command protocol on purpose (`POST /api/run` runs an
   can't name a tab's agent (tmux) reports the processes under the tab's shell instead
   (`OpenTab::processes`, exact arguments from `adapters/terminal/procs`), and `domain::running` finds
   the agent and its session in them through `AgentCatalog`, so terminals still never see agents.
-  tmux runs one server per socket: `procs` finds the sockets of all of them, and a workspace carries
-  its server's as `tmux_socket` when it isn't the default one.
+  tmux runs one server per socket: `procs` finds the sockets of all of them, `sockets` checks that one
+  is safe to connect to (every path from the process table or a snapshot goes through it), and a
+  workspace carries its server's as `tmux_socket`. `Terminal::reopen_on` says where a saved one goes now.
 - **`SessionHistory`**: one agent's session history: `find`, `title_for`, `scan` (recent sessions).
   Each adapter decides which of its sessions are *recoverable* (interactive, not scripted). An agent
   that hides its launch flags from the terminal (Pi renames its process) keeps its own record of
@@ -70,8 +71,10 @@ left out when one could not be kept, so it restores as a plain shell; `leftOutUn
 `leftOut` that only says the session's flags are undecided, which a live reading decides). A version records the
 terminal it was captured from (`source.terminal`, when not cmux), for information only; any terminal
 adapter can restore it. A workspace records `pinned` (cmux's `isPinned`), which restore does not
-reapply. One from a tmux server other than the default records its socket (`tmuxSocket`), where
-restore creates it; an import drops it, since it names a server of another machine.
+reapply. One from tmux records its server's socket (`tmuxSocket`), where restore creates it, and its
+session's name when that isn't the workspace's (`tmuxName`). Without a socket (0.2.1 and older) it
+belongs to the server plain `tmux` uses; an import drops both, since they name a server of another
+machine.
 
 Snapshots are user-editable files whose contents end up as commands in a shell. Every value that
 reaches a command is validated (no control characters; session IDs checked per agent) and every
