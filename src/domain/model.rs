@@ -117,17 +117,17 @@ impl Workspace {
         self.tmux_name.as_deref().unwrap_or(&self.name)
     }
 
-    /// `captured` is this saved workspace, read again: the same name, on the same tmux server. One
-    /// saved without its server was on `current`, the one plain `tmux` reaches (None for cmux, where
-    /// the name alone decides).
-    pub fn is_same_as(&self, captured: &Workspace, current: Option<&str>) -> bool {
-        let (saved, name) = (self.session_name(), captured.session_name());
-        match (&self.tmux_socket, current) {
-            (_, None) => saved.eq_ignore_ascii_case(name),
-            (None, Some(_)) => current == captured.tmux_socket.as_deref() && saved.eq_ignore_ascii_case(name),
-            // tmux tells `Main` and `main` apart.
-            (Some(_), Some(_)) => self.tmux_socket == captured.tmux_socket && saved == name,
-        }
+    /// `id` is this workspace's in the terminal. 0.2.1 and older saved the IDs of a tmux server that
+    /// isn't the usual one without its process.
+    pub fn is_same_id(&self, id: Option<&str>) -> bool {
+        let (Some(saved), Some(id)) = (self.cmux_workspace_id.as_deref(), id) else { return false };
+        saved == id || (self.tmux_socket.is_none() && id.strip_prefix(saved).is_some_and(|r| r.starts_with('.')))
+    }
+
+    /// `captured` is on this saved workspace's tmux server. One saved without its server was on
+    /// `current`, the one plain `tmux` reaches (None for cmux, which has none).
+    pub fn on_server_of(&self, captured: &Workspace, current: Option<&str>) -> bool {
+        current.is_none() || self.tmux_socket.as_deref().or(current) == captured.tmux_socket.as_deref()
     }
 
     /// Its windows when they cover its tabs exactly; None otherwise (an edit changed its tabs,
@@ -264,10 +264,11 @@ pub fn other_server(socket: Option<&str>) -> Option<&str> {
 /// `new` only adds the tmux servers `old` was saved without (by 0.2.1 or older): not a change.
 pub fn only_adds_servers(old: &[Workspace], new: &[Workspace]) -> bool {
     old.len() == new.len()
-        && old
-            .iter()
-            .zip(new)
-            .all(|(o, n)| o == n || (o.tmux_socket.is_none() && *o == Workspace { tmux_socket: None, ..n.clone() }))
+        && old.iter().zip(new).all(|(o, n)| {
+            let id = if o.is_same_id(n.cmux_workspace_id.as_deref()) { &o.cmux_workspace_id } else { &None };
+            let without = || Workspace { tmux_socket: None, cmux_workspace_id: id.clone(), ..n.clone() };
+            o == n || (o.tmux_socket.is_none() && *o == without())
+        })
 }
 
 /// Non-empty and unique (case-insensitive) among `used`, which it joins: "workspace", "Alpha",
@@ -555,5 +556,28 @@ mod tests {
             assert_eq!(other_server(Some(other)), Some(other));
         }
         assert_eq!(other_server(None), None);
+    }
+
+    #[test]
+    fn adding_only_what_0_2_1_did_not_save_is_no_change() {
+        let ws = |socket: Option<&str>, id: &str| Workspace {
+            windows: vec![],
+            name: "job".into(),
+            color: None,
+            cwd: "/w".into(),
+            git_branch: None,
+            pinned: false,
+            tmux_socket: socket.map(String::from),
+            tmux_name: None,
+            cmux_workspace_id: Some(id.into()),
+            tabs: vec![],
+        };
+        let only_adds = |old: Workspace, new: Workspace| only_adds_servers(&[old], &[new]);
+        assert!(only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@17")));
+        assert!(only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@17.60")), "the server's process, new too");
+        assert!(!only_adds(ws(None, "$0@17"), ws(Some("/a/s"), "$0@18")), "another session");
+        assert!(!only_adds(ws(None, "$0@1"), ws(Some("/a/s"), "$0@17.60")), "not that ID");
+        assert!(!only_adds(ws(Some("/a/s"), "$0@17"), ws(Some("/b/s"), "$0@17")), "it moved");
+        assert!(!only_adds_servers(&[ws(None, "$0@17")], &[]));
     }
 }

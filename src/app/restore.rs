@@ -9,7 +9,7 @@ use super::{Ctx, read_open};
 use crate::adapters::agents::Agents;
 use crate::adapters::home_dir;
 use crate::adapters::store::Store;
-use crate::domain::model::{SessionRef, Tab, Workspace, has_control, parse_ref};
+use crate::domain::model::{SessionRef, Tab, Workspace, has_control, other_server, parse_ref};
 use crate::domain::plan::{
     Action, ApplyStep, Picked, Placement, Plan, PlanSource, Selection, build_actions_picked, recovered_workspace,
     select_picked,
@@ -155,17 +155,11 @@ fn place(
     let mut placement = Placement::default();
     let mut lost = BTreeMap::new();
     for (i, w) in workspaces.iter_mut().enumerate() {
-        let unreadable = |s: &String| open.servers.unreadable.contains(s);
-        let Some(socket) = w.tmux_socket.clone() else {
-            if open.servers.current.as_ref().is_some_and(unreadable) {
-                placement.unreadable.insert(i);
-            }
-            continue;
-        };
-        if unreadable(&socket) {
-            placement.unreadable.insert(i);
+        if let Some(why) = open.servers.may_hold(w) {
+            placement.held.insert(i, why);
             continue;
         }
+        let Some(socket) = w.tmux_socket.clone() else { continue };
         w.tmux_socket = match terminal.reopen_on(&socket) {
             Reopen::Anywhere => {
                 w.tmux_name = None;
@@ -173,13 +167,15 @@ fn place(
             }
             Reopen::On(socket) => Some(socket),
             Reopen::Moved { default, why } => {
+                // By the name it has in the snapshot: the session's may be another's there.
+                w.tmux_name = None;
                 placement.moved.insert(i);
                 lost.insert(i, why);
                 Some(default)
             }
         };
-        if w.tmux_socket.as_ref().is_some_and(unreadable) {
-            placement.unreadable.insert(i);
+        if placement.moved.contains(&i) && w.tmux_socket.as_ref().is_some_and(|s| open.servers.unreadable.contains(s)) {
+            placement.held.insert(i, "the default tmux server runs but can't be read");
         }
     }
     (placement, lost)
@@ -196,12 +192,22 @@ pub fn make_plan(
     let (placement, lost) = place(&mut saved, open, terminal);
     let built = build_actions_picked(&saved, open, agents, &picked, &placement);
     // What couldn't be read may hold sessions this plan opens again.
-    let unread = open.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.clone()).collect();
+    let unread = open.not_read();
     let servers = lost
         .iter()
         .filter(|(i, _)| built.opened.contains(i))
         .map(|(&i, why)| format!("{}: {why}, so it opens on the default tmux server", saved[i].name))
         .collect();
+    // Plans name a server that isn't the usual one; the usual one needs naming when `tmux` here
+    // reaches another, or the restored sessions seem missing.
+    let current = open.servers.current.as_ref();
+    let away = |w: &Workspace| {
+        let socket = w.tmux_socket.as_ref().filter(|&s| current.is_some_and(|c| c != s))?;
+        other_server(Some(socket))
+            .is_none()
+            .then(|| format!("{}: opens on the tmux server at {socket}, not the one `tmux` reaches from here", w.name))
+    };
+    let away = built.opened.iter().filter(|i| !lost.contains_key(i)).filter_map(|&i| away(&saved[i])).collect();
     // The process and a count too: two plans in one millisecond (two processes, or one) differ.
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -212,7 +218,8 @@ pub fn make_plan(
         source,
         actions: built.actions,
         skipped: built.skipped,
-        warnings: [unread, notes, built.warnings, servers].concat(),
+        warnings: [unread, notes, built.warnings, servers, away].concat(),
+        held: built.held,
     })
 }
 

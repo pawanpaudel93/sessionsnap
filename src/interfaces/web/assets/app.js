@@ -871,7 +871,8 @@ function picker(placeholder, load, { immediate = false, emptyNote = "Nothing to 
       ? items.map((it) => h("li", {}, h("button", { class: "pick", onclick: it.pick },
         h("span", { class: "ellipsis" }, it.label),
         it.sub ? h("span", { class: "muted small ellipsis" }, it.sub) : null)))
-      : [h("li", { class: "note" }, input.value.trim() ? "No matches." : emptyNote)]));
+      : [h("li", { class: "note" }, input.value.trim() ? "No matches." : emptyNote)]),
+      ...(items.notes || []).map((n) => h("li", { class: "note" }, n)));
   };
   // `load` returns null for "nothing typed yet": the list then stays empty.
   // Only the newest search shows its results; one that finishes later is dropped.
@@ -930,10 +931,12 @@ function addWorkspace(name, have) {
       const p = picker(`Filter workspaces open in ${TERMINAL}`, async (q, wanted) => {
         const r = await sessionsnap(["open"], undefined, wanted);
         if (!r) return null;
-        return r.result.workspaces
+        const found = r.result.workspaces
           .filter((w) => !have.has(w.name))
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
           .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
+        // A tmux server that can't be read: what it has is missing here.
+        return Object.assign(found, { notes: r.result.warnings });
       }, { immediate: true, emptyNote: `Every workspace open in ${TERMINAL} is already in this snapshot.` });
       slot.replaceChildren(p);
       p.focusInput();
@@ -1238,7 +1241,11 @@ async function showPlan(out, args, notice) {
 function renderPlan(r, remake) {
   const plan = r.result.plan;
   if (r.exit === 3 || plan.actions.length === 0) {
-    return h("div", { class: "banner ok" }, icon("check"), "Nothing to restore: everything is already open.");
+    if (!plan.held && !plan.warnings.length) return h("div", { class: "banner ok" }, icon("check"), "Nothing to restore: everything is already open.");
+    return h("div", { class: "plan" },
+      h("div", { class: `banner ${plan.held ? "caution" : "ok"}` }, icon(plan.held ? "warn" : "check"),
+        plan.held ? "Nothing to restore: some of it may still be open where sessionsnap can't look." : "Nothing to restore: everything is already open."),
+      ...planNotes(plan));
   }
   const tabs = plan.actions.reduce((n, a) => n + a.tabs.length, 0);
   const apply = actionButton(`Open ${plural(tabs, "tab")}`, async () => {
@@ -1258,12 +1265,23 @@ function renderPlan(r, remake) {
       h("div", { class: "row" }, icon(a.action === "create-workspace" ? "plus" : "chevron"),
         a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name), onServer(a)) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName), onServer(a))),
       h("ul", {}, a.tabs.map((t) => h("li", { class: "ellipsis" }, t.title, t.type !== "agent" && t.command ? h("span", { class: "mono" }, `  runs: ${t.command}`) : null)))))),
+    ...planNotes(plan),
+    h("div", { class: "row" }, h("span", { class: "grow" }), apply));
+}
+
+// What a plan leaves out, and what to know before applying it.
+function planNotes(plan) {
+  return [
     plan.skipped.length
       ? h("details", {}, h("summary", {}, `${plan.skipped.length} already open or skipped`),
         h("ul", { class: "muted small" }, plan.skipped.map((s) => h("li", {}, s))))
       : null,
-    plan.warnings.length ? h("ul", { class: "banner caution warnings" }, plan.warnings.map((w) => h("li", {}, w))) : null,
-    h("div", { class: "row" }, h("span", { class: "grow" }), apply));
+    warningList(plan.warnings),
+  ];
+}
+
+function warningList(warnings) {
+  return warnings?.length ? h("ul", { class: "banner caution warnings" }, warnings.map((w) => h("li", {}, w))) : null;
 }
 
 function renderSteps(result) {
@@ -1287,6 +1305,7 @@ async function viewRecent() {
   return h("section", { class: "stack" },
     h("div", { class: "row" }, h("div", { class: "grow" }, h("h1", {}, `Not open in ${TERMINAL}`),
       h("p", { class: "muted small" }, "Agent sessions you used recently that have no tab now.")), pick),
+    warningList(r.result.warnings),
     sessions.length === 0
       ? h("div", { class: "empty" }, h("strong", {}, "Nothing missing"), `Every recent agent session has a tab in ${TERMINAL}.`)
       : h("div", { class: "stack" },

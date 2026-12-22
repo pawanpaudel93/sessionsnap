@@ -163,7 +163,7 @@ sessionsnap import work.json --map /Users/me=/home/me   # save it there, its fol
 `export` writes only the snapshot: folders, titles, commands and agent session IDs, never an
 agent's history of a session. Resuming an agent tab on the other machine needs that session there
 too. A tmux session's server is left out of an import: its sessions
-open on this machine's default server. An import is checked like any version file when restored, and
+open on the server plain `tmux` uses there. An import is checked like any version file when restored, and
 `restore --plan` shows the command each terminal tab will run: read it before restoring a file
 from someone else. A tab whose folder is gone (a removed git worktree) is restored as a plain shell
 in your home folder, with a warning.
@@ -173,8 +173,9 @@ in your home folder, with a warning.
 An automatic snapshot is saved every interval (by launchd on macOS, a systemd user timer on Linux) from the terminal it was added
 in (cmux or tmux), even when sessionsnap isn't running. A run with no changes writes nothing, so its
 history holds one version per change. Runs are skipped while that terminal is not running or shows
-no workspaces, and a run from another terminal (`schedule run` by hand inside the other one) is
-skipped too. cmux, in its default socket mode, only answers programs started inside it, so a
+no workspaces, or while tmux's default server is down and only others run (after a reboot, say), when
+the snapshot has sessions of the default one. A run from another terminal (`schedule run` by hand
+inside the other one) is skipped too. cmux, in its default socket mode, only answers programs started inside it, so a
 scheduled run (started by launchd) saves from the state cmux writes every few seconds, and says so.
 `list` shows automatic snapshots under their own heading, and only their schedule saves to them: copy a version
 out with `sessionsnap save <name> --from <auto>@<v>` to keep it. A new automatic snapshot keeps the
@@ -241,9 +242,13 @@ that socket can't be used, the plan says why and the session opens on the defaul
 is gone, or another user owns or could replace it (a tmux client gives the server it connects to its
 whole environment, so sessionsnap never connects to one that isn't yours). A server that runs but
 can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
-again: it may still be open there. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
-still called `main` on its server. To save only some sessions, name them with `save -w`; to read only
-the server plain `tmux` uses, set `SESSIONSNAP_TMUX_SERVERS=current`.
+again: it may still be open there. So does what was saved from other servers when they can't be
+looked for. Sessions with one name on two servers are saved as `main` and `main (2)`; the second is
+still called `main` on its server, unless it has to open on the default one. To save only some
+sessions, name them with `save -w`; to read only the server plain `tmux` uses, set
+`SESSIONSNAP_TMUX_SERVERS=current`: a restore then doesn't open what was saved from another server
+while that server runs. On macOS, outside both terminals, only the default server's sessions make
+sessionsnap pick tmux by itself: use `--terminal tmux` for others.
 
 tmux doesn't say which agent runs in a pane, so sessionsnap looks in the pane, and under its shell, for an
 agent's process and reads its arguments exactly (`/proc` on Linux, the kernel on macOS). Its session
@@ -437,6 +442,9 @@ Snapshots are user-editable files whose contents end up as commands in a shell, 
 - A tab whose flags, ID, folder or command hold a control character (newline, ^C, ESC …) is never
   run, and an agent record with one is not saved. A resume command with a backslash is not typed
   into an already open workspace (`cmux send` would turn `\n` into Enter).
+- A tmux server gets the whole environment of what connects to it, so sessionsnap connects only to a
+  socket that you own, in folders that only you, root or their group can change (or sticky ones, like
+  `/tmp`), and never to one named in a snapshot without that check.
 - Environment variables from cmux's state are never stored. Of an agent's flags, only those on its
   allow-list are saved; every other known flag (`--append-system-prompt`, `-c mcp_servers…`, …) is
   left out, and `save` names what it left out. A flag sessionsnap doesn't know (`--api-key`,

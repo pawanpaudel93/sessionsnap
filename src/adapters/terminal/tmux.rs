@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Result, bail};
 
@@ -19,7 +20,9 @@ use crate::adapters::process::{Output, ProcessRunner, Runner};
 use crate::domain::model::{Window, other_server, unique_name};
 use crate::domain::terminal::TerminalKind;
 use crate::error::{Exit, failure};
-use crate::ports::{LaunchTab, OpenState, OpenTab, OpenWorkspace, Reopen, Servers, Shown, TabProcess, Terminal};
+use crate::ports::{
+    LaunchTab, OpenState, OpenTab, OpenWorkspace, Reopen, Servers, Shown, TabProcess, Terminal, Unread,
+};
 
 /// The session option that keeps a workspace's name when tmux can't (it turns `.` and `:` into `_`).
 const NAME_OPTION: &str = "@sessionsnap_name";
@@ -33,6 +36,8 @@ const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const OTHER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// At most this many processes are read under one pane's shell.
 const MAX_PROCESSES: usize = 20;
+/// At most this many are read under a server that was not read itself.
+const MAX_SERVER_PROCESSES: usize = 1000;
 
 pub struct Tmux<R: Runner, P: Processes> {
     pub runner: R,
@@ -93,15 +98,24 @@ struct Pane {
     cwd: String,
 }
 
+/// What was read of every server.
+struct Read {
+    panes: Vec<Pane>,
+    servers: Servers,
+    /// The processes of the servers that were not read.
+    unread: Vec<u32>,
+    warnings: Vec<String>,
+}
+
 impl<R: Runner, P: Processes> Tmux<R, P> {
-    /// The current server runs with at least one session; or, with `any`, one on another socket.
+    /// The current server runs with at least one session; or, with `any`, one on another socket
+    /// does, or runs and can't be read (then tmux is what can say why).
     pub fn has_sessions(&self, any: bool) -> bool {
         let has = |on: On, wait| self.panes(on, wait).is_ok_and(|p| p.is_some_and(|p| !p.is_empty()));
-        let other = |socket: &str| (self.sockets.check)(socket) == Ok(At::Socket) && has(Some(socket), OTHER_TIMEOUT);
+        let other = |socket: &str| self.other_panes(socket).map_or(true, |p| !p.is_empty());
+        let others = || self.procs.tmux_servers().unwrap_or_default().into_iter().map(|s| s.socket);
         has(None, CALL_TIMEOUT)
-            || (any
-                && !self.only_current
-                && self.procs.tmux_servers().is_ok_and(|s| s.iter().any(|s| other(&s.socket))))
+            || (any && !self.only_current && others().any(|s| s != self.current_socket && other(&s)))
     }
 
     /// Runs tmux with `-u`: without a UTF-8 locale (launchd gives none) tmux turns control
@@ -144,31 +158,37 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
         (socket != self.current_socket).then_some(socket)
     }
 
-    /// Every pane of every server, the default one's first, then by socket: the order is the same
-    /// whichever server this runs inside. A server that can't be read is left out with a warning
-    /// (and is in the sockets returned); only the one plain `tmux` uses failing is an error.
-    fn all_panes(&self, warnings: &mut Vec<String>) -> Result<(Vec<Pane>, Vec<String>)> {
+    /// Every pane of every server, the usual one's first, then by socket: the order is the same
+    /// whichever server this runs inside. A server that can't be read is left out, with a warning
+    /// and in `Read::servers`; only the one plain `tmux` uses failing is an error.
+    fn read_servers(&self) -> Result<Read> {
         let own = self.panes(None, CALL_TIMEOUT)?;
-        let own_runs = own.is_some();
+        let mut servers =
+            Servers { current: Some(self.current_socket.clone()), current_runs: own.is_some(), ..Default::default() };
         let mut panes = own.unwrap_or_default();
         panes.iter_mut().for_each(|p| p.on_socket(&self.current_socket));
-        let mut unreadable = vec![];
-        let servers = match self.only_current {
-            true => vec![],
-            false => self.procs.tmux_servers().unwrap_or_else(|e| {
+        let (mut warnings, mut unread) = (vec![], vec![]);
+        let found = self.procs.tmux_servers().unwrap_or_else(|e| {
+            servers.unknown = true;
+            if !self.only_current {
                 warnings.push(format!("could not look for tmux servers on other sockets: {e:#}"));
-                vec![]
-            }),
-        };
+            }
+            vec![]
+        });
         // A process may hold a socket it was started with besides the one it answers on.
         let mut by_pid: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-        for s in &servers {
+        for s in &found {
             by_pid.entry(s.pid).or_default().push((self.sockets.resolve)(&s.socket));
         }
         for (pid, sockets) in &by_pid {
             let known = |server: &str, panes: &[Pane]| panes.iter().any(|p| p.server == server);
-            let sessionless = own_runs && panes.iter().all(|p| p.socket != self.current_socket);
+            let sessionless = servers.current_runs && panes.iter().all(|p| p.socket != self.current_socket);
             if known(&pid.to_string(), &panes) || (sessionless && sockets.contains(&self.current_socket)) {
+                continue;
+            }
+            if self.only_current {
+                servers.not_asked.extend(sockets.iter().filter(|&s| *s != self.current_socket).cloned());
+                unread.push(*pid);
                 continue;
             }
             let mut why = None;
@@ -196,14 +216,16 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
             }
             if let Some((socket, why)) = why {
                 warnings.push(format!("left out the tmux sessions of the server at {socket} (process {pid}): {why}"));
-                unreadable.push(socket.clone());
+                servers.unreadable.push(socket.clone());
+                servers.unread.push(Unread { pid: *pid, started: 0, sockets: sockets.clone() });
+                unread.push(*pid);
             }
         }
         // Read after all, by another process.
-        unreadable.retain(|s| panes.iter().all(|p| &p.socket != s));
+        servers.unreadable.retain(|s| panes.iter().all(|p| &p.socket != s));
         let place = |p: &Pane| (other_server(Some(&p.socket)).is_some(), p.socket.clone());
         panes.sort_by_cached_key(place);
-        Ok((panes, unreadable))
+        Ok(Read { panes, servers, unread, warnings })
     }
 
     /// Every pane of the server at `socket`, which runs; an error says why it can't be read.
@@ -254,42 +276,48 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
     }
 
     /// What runs in each pane, breadth first (the agent before the tools it runs): its own process,
-    /// usually a shell but an agent when tmux was given one to run, then what runs under it.
-    fn processes(&self, panes: &[Pane]) -> Result<HashMap<u32, Vec<TabProcess>>> {
+    /// usually a shell but an agent when tmux was given one to run, then what runs under it. Also
+    /// what runs on each server that was not read, into `servers`.
+    fn processes(&self, read: &mut Read) -> Result<HashMap<u32, Vec<TabProcess>>> {
         let procs = self.procs.list()?;
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
         for p in &procs {
             children.entry(p.ppid).or_default().push(p);
         }
-        Ok(panes
-            .iter()
-            .map(|pane| {
-                let mut queue: Vec<&Proc> = by_pid.get(&pane.pid).copied().into_iter().collect();
-                let mut i = 0;
-                while i < queue.len() && queue.len() < MAX_PROCESSES {
-                    queue.extend(children.get(&queue[i].pid).into_iter().flatten());
-                    i += 1;
-                }
-                let found = queue
-                    .iter()
-                    .take(MAX_PROCESSES)
-                    .filter_map(|p| Some(TabProcess { argv: self.procs.argv(p.pid)?, started: p.started }))
-                    .collect();
-                (pane.pid, found)
-            })
-            .collect())
+        let under = |pid: u32, most: usize| -> Vec<TabProcess> {
+            let mut queue: Vec<&Proc> = by_pid.get(&pid).copied().into_iter().collect();
+            let mut i = 0;
+            while i < queue.len() && queue.len() < most {
+                queue.extend(children.get(&queue[i].pid).into_iter().flatten());
+                i += 1;
+            }
+            let found = queue.iter().take(most);
+            found.filter_map(|p| Some(TabProcess { argv: self.procs.argv(p.pid)?, started: p.started })).collect()
+        };
+        for u in &mut read.servers.unread {
+            let started = by_pid.get(&u.pid).and_then(|p| p.started.duration_since(UNIX_EPOCH).ok());
+            u.started = started.map_or(0, |d| d.as_secs());
+        }
+        read.servers.processes = read.unread.iter().flat_map(|&pid| under(pid, MAX_SERVER_PROCESSES)).collect();
+        Ok(read.panes.iter().map(|pane| (pane.pid, under(pane.pid, MAX_PROCESSES))).collect())
     }
 
-    /// `name`, or `name-2`, `name-3`… when a session already has it (tmux refuses duplicates).
-    fn free_name(&self, on: On, name: &str) -> Result<String> {
+    /// The name tmux gets for a session called `whole`, and the one to keep for it: `name-2`,
+    /// `name-3`… when a session already has it (tmux refuses duplicates). The kept one is numbered
+    /// too only when a session is really called that (`a.b` is `a_b` to tmux, but isn't its name),
+    /// so that the next restore finds each by its name.
+    fn free_name(&self, on: On, whole: &str) -> Result<(String, String)> {
+        let name = session_name(whole);
         for i in 1..100 {
-            let n = if i == 1 { name.to_string() } else { format!("{name}-{i}") };
+            let number = if i == 1 { String::new() } else { format!("-{i}") };
+            let n = format!("{name}{number}");
             if !self.tmux(on, &["has-session", "-t", &format!("={n}")])?.success {
-                return Ok(n);
+                let same = i > 1 && self.panes(on, CALL_TIMEOUT)?.is_some_and(|p| p.iter().any(|p| p.name == whole));
+                return Ok((n, if same { format!("{whole}{number}") } else { whole.to_string() }));
             }
         }
-        Ok(name.to_string())
+        Ok((name, whole.to_string()))
     }
 
     /// Opens `tab` in a new window of session `session` and types its command; returns the window.
@@ -351,14 +379,13 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
     }
 
     fn read_open_state(&self) -> Result<OpenState> {
-        let mut left_out = vec![];
-        let (panes, unreadable) = self.all_panes(&mut left_out)?;
-        let mut warnings: Vec<_> =
-            left_out.into_iter().map(|message| crate::ports::OpenWarning { workspace: None, message }).collect();
-        let mut processes = if panes.is_empty() {
+        let mut read = self.read_servers()?;
+        let warning = |message| crate::ports::OpenWarning { workspace: None, message };
+        let mut warnings: Vec<_> = std::mem::take(&mut read.warnings).into_iter().map(warning).collect();
+        let mut processes = if read.panes.is_empty() && read.unread.is_empty() {
             HashMap::new()
         } else {
-            self.processes(&panes).unwrap_or_else(|e| {
+            self.processes(&mut read).unwrap_or_else(|e| {
                 let message = format!("could not read the processes in tmux, so no agent tabs were found: {e:#}");
                 warnings.push(crate::ports::OpenWarning { workspace: None, message });
                 HashMap::new()
@@ -367,7 +394,7 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
         let mut workspaces: Vec<OpenWorkspace> = vec![];
         // The window of each workspace's last pane: tmux lists a window's panes together.
         let mut last_window: HashMap<String, String> = HashMap::new();
-        for pane in &panes {
+        for pane in &read.panes {
             let tab = OpenTab {
                 reference: Some(pane.pane_id.clone()),
                 title: pane.window_name.clone(),
@@ -401,9 +428,8 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
             }
         }
         self.number(&mut workspaces);
-        let servers = Servers { current: Some(self.current_socket.clone()), unreadable };
         // tmux keeps no state: with no session open there is nothing to read.
-        Ok(OpenState { live: !workspaces.is_empty(), state_version: None, workspaces, warnings, servers })
+        Ok(OpenState { live: !workspaces.is_empty(), state_version: None, workspaces, warnings, servers: read.servers })
     }
 
     fn reopen_on(&self, socket: &str) -> Reopen {
@@ -426,7 +452,7 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
             (self.sockets.prepare)(socket).map_err(|why| failure(Exit::Error, why))?;
         }
         let first = tabs.first();
-        let tmux_name = self.free_name(on, &session_name(name))?;
+        let (tmux_name, name) = self.free_name(on, name)?;
         let (session_arg, cwd_arg) = (literal(&tmux_name), literal(first.map_or(cwd, |t| t.cwd.as_str())));
         let title_arg = first.map(|t| literal(&t.title)).filter(|t| !t.is_empty());
         let mut args = vec!["new-session", "-d", "-P", "-F", "#{session_id} #{window_id}", "-s", &session_arg];
@@ -439,7 +465,7 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
             return Err(failure(Exit::Error, format!("tmux new-session printed no session: {out}")));
         };
         // Option values are not formats, so these go as they are.
-        self.tmux_ok(on, &["set-option", "-t", session, NAME_OPTION, name])?;
+        self.tmux_ok(on, &["set-option", "-t", session, NAME_OPTION, &name])?;
         self.tmux_ok(on, &["set-option", "-t", session, AS_OPTION, &tmux_name])?;
         let mut window = first_window.to_string();
         // The pane the next split goes beside: a new window's only pane, then each split's own, so
@@ -670,6 +696,8 @@ mod tests {
         procs: Vec<Proc>,
         argv: HashMap<u32, Vec<String>>,
         servers: Vec<Server>,
+        /// Servers can't be looked for (`lsof` failed).
+        blind: bool,
     }
 
     impl Processes for FakeProcs {
@@ -680,6 +708,9 @@ mod tests {
             self.argv.get(&pid).cloned()
         }
         fn tmux_servers(&self) -> Result<Vec<Server>> {
+            if self.blind {
+                bail!("`lsof` failed")
+            }
             Ok(self.servers.clone())
         }
     }
@@ -740,6 +771,7 @@ mod tests {
         FakeProcs {
             procs: list.iter().map(|&(pid, ppid, _)| Proc { pid, ppid, started: SystemTime::UNIX_EPOCH }).collect(),
             argv: list.iter().map(|&(pid, _, argv)| (pid, argv.iter().map(|a| a.to_string()).collect())).collect(),
+            blind: false,
             servers: vec![],
         }
     }
@@ -986,6 +1018,41 @@ mod tests {
         let why = "(process 61): another tmux server took its socket";
         assert_eq!(messages(&open), [format!("left out the tmux sessions of the server at {PIPE} {why}")]);
         assert!(open.servers.unreadable.is_empty(), "what is at that path was read");
+        assert_eq!(open.servers.unread, [Unread { pid: 61, started: 0, sockets: vec![PIPE.into()] }]);
+    }
+
+    /// `pid`, started at 1700, a child of `ppid`, running `argv`.
+    fn started(t: &mut Tmux<FakeTmux, FakeProcs>, pid: u32, ppid: u32, argv: &[&str]) {
+        t.procs.procs.push(Proc { pid, ppid, started: UNIX_EPOCH + std::time::Duration::from_secs(1700) });
+        t.procs.argv.insert(pid, strings(argv));
+    }
+
+    #[test]
+    fn what_runs_on_a_server_that_was_not_read_is_still_seen() {
+        let programs = |t: &Tmux<FakeTmux, FakeProcs>| -> Vec<String> {
+            t.read_open_state().unwrap().servers.processes.into_iter().map(|p| p.argv[0].clone()).collect()
+        };
+        let mut t = two_servers();
+        started(&mut t, 60, 1, &["tmux"]);
+        started(&mut t, 200, 60, &["claude"]);
+        assert!(programs(&t).is_empty(), "read: its sessions say what runs");
+        // Its socket taken by a newer server.
+        t.procs.servers.push(Server { pid: 61, socket: PIPE.into() });
+        started(&mut t, 61, 1, &["tmux"]);
+        started(&mut t, 201, 61, &["zsh"]);
+        started(&mut t, 202, 201, &["codex"]);
+        assert_eq!(programs(&t), ["tmux", "zsh", "codex"]);
+        assert_eq!(
+            t.read_open_state().unwrap().servers.unread,
+            [Unread { pid: 61, started: 1700, sockets: vec![PIPE.into()] }]
+        );
+        // Its sessions unreadable, and no other server read.
+        let mut t = two_servers();
+        t.runner.panes = None;
+        t.runner.others.clear();
+        started(&mut t, 60, 1, &["tmux"]);
+        started(&mut t, 200, 60, &["claude"]);
+        assert_eq!(programs(&t), ["tmux", "claude"]);
     }
 
     #[test]
@@ -1020,7 +1087,40 @@ mod tests {
     fn only_the_current_server_is_read_when_asked() {
         let mut t = two_servers();
         t.only_current = true;
-        assert_eq!(rows(&t.read_open_state().unwrap()).len(), 1);
+        started(&mut t, 200, 60, &["claude"]);
+        started(&mut t, 60, 1, &["tmux"]);
+        let open = t.read_open_state().unwrap();
+        assert_eq!((rows(&open).len(), messages(&open)), (1, vec![]));
+        assert_eq!(open.servers.not_asked, [PIPE], "it runs: what it has isn't closed");
+        assert_eq!((open.servers.unreadable.len(), open.servers.processes.len()), (0, 2));
+        assert!(!t.runner.calls.borrow().iter().any(|c| c.contains(&PIPE.to_string())), "never asked");
+        assert!(open.servers.current_runs && !open.servers.unknown);
+    }
+
+    #[test]
+    fn servers_that_cannot_be_looked_for_are_not_taken_for_closed() {
+        let mut t = two_servers();
+        t.procs.blind = true;
+        let open = t.read_open_state().unwrap();
+        assert!(open.servers.unknown);
+        assert_eq!(rows(&open).len(), 1);
+        assert_eq!(messages(&open), ["could not look for tmux servers on other sockets: `lsof` failed"]);
+    }
+
+    #[test]
+    fn a_name_taken_on_the_server_is_numbered_in_full() {
+        let mut t = two_servers();
+        t.runner.taken = vec!["a_b".into()];
+        let mut kept = |open: &str, whole: &str| {
+            t.runner.panes = Some(line("$0", "a_b", open, "a", "%0", 100, "/w"));
+            t.runner.calls.borrow_mut().clear();
+            t.create_workspace(whole, "/w", None, &[]).unwrap();
+            let calls = t.runner.calls.borrow();
+            calls.iter().find(|c| c.contains(&NAME_OPTION.to_string()) && c[0] == "set-option").unwrap()[4].clone()
+        };
+        assert_eq!(kept("a:b", "a:b"), "a:b-2", "else both read back as `a:b`");
+        assert_eq!(kept("a.b", "a:b"), "a:b", "only tmux has them alike: found by its name next time");
+        assert_eq!(kept("", "a_b"), "a_b-2");
     }
 
     #[test]
@@ -1028,7 +1128,12 @@ mod tests {
         let mut t = two_servers();
         t.runner.panes = None;
         assert!(t.has_sessions(true) && !t.has_sessions(false));
+        t.only_current = true;
+        assert!(!t.has_sessions(true));
+        t.only_current = false;
         t.procs.servers = servers(&[(60, "/evil/s")]);
+        assert!(t.has_sessions(true), "it runs, and only tmux can say why it can't be read");
+        t.procs.servers.clear();
         assert!(!t.has_sessions(true));
     }
 

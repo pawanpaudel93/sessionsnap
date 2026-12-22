@@ -121,12 +121,27 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
     out
 }
 
-/// Replaces the workspaces of `base` that `captured` are (`Workspace::is_same_as`), keeping their
+/// The saved workspace that `captured` is, read again: the same name on the same tmux server. A
+/// session's own name decides, as tmux tells `Main` and `main` apart; one saved without its server
+/// may have been numbered for that ("main (2)"), and is found by that name first.
+fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) -> Option<usize> {
+    let find = |is: &dyn Fn(&Workspace) -> bool| {
+        let id = captured.cmux_workspace_id.as_deref();
+        // By its ID too: 0.2.1 may have saved it from inside a server that isn't the current one now.
+        saved.iter().position(|s| (s.on_server_of(captured, current) || s.is_same_id(id)) && is(s))
+    };
+    let session = captured.session_name();
+    find(&|s| s.name == captured.name && (s.tmux_socket.is_none() || s.session_name() == session))
+        .or_else(|| find(&|s| s.session_name() == session))
+        .or_else(|| find(&|s| s.tmux_socket.is_none() && s.session_name().eq_ignore_ascii_case(session)))
+}
+
+/// Replaces the workspaces of `base` that `captured` are (`same`), keeping their
 /// color; appends new ones, numbered when another tmux server's session has the name.
 pub fn merge(base: &[Workspace], captured: Vec<Workspace>, current: Option<&str>) -> Vec<Workspace> {
     let mut out = base.to_vec();
     for mut ws in captured {
-        match out.iter().position(|b| b.is_same_as(&ws, current)) {
+        match same(&out, &ws, current) {
             Some(i) => {
                 ws.color = out[i].color.take().or(ws.color);
                 name_as(&mut ws, out[i].name.clone());
@@ -159,7 +174,7 @@ fn keep_names(previous: &[Workspace], captured: &mut [Workspace], current: Optio
     let mut used: Vec<String> = vec![];
     let mut kept = vec![false; captured.len()];
     for (ws, kept) in captured.iter_mut().zip(&mut kept) {
-        let had = previous.iter().find(|p| p.is_same_as(ws, current)).map(|p| p.name.clone());
+        let had = same(previous, ws, current).map(|i| previous[i].name.clone());
         if let Some(name) = had.filter(|n| !used.iter().any(|u| u.eq_ignore_ascii_case(n))) {
             used.push(name.clone());
             name_as(ws, name);
@@ -180,38 +195,33 @@ pub fn keep_unread(
     mut workspaces: Vec<Workspace>,
     servers: &Servers,
 ) -> (Vec<Workspace>, Vec<String>) {
-    let unread = |w: &Workspace| {
-        w.tmux_socket.as_ref().or(servers.current.as_ref()).is_some_and(|s| servers.unreadable.contains(s))
-    };
-    let mut kept: Vec<String> = vec![];
-    for (i, p) in previous.iter().enumerate() {
-        if unread(p) {
-            kept.push(p.name.clone());
-            workspaces.insert(i.min(workspaces.len()), p.clone());
-        }
-    }
+    // Unless a newer server on its socket has a session of that name: the two would be one.
+    let again = |p| workspaces.iter().any(|w| same(std::slice::from_ref(p), w, servers.current.as_deref()).is_some());
+    let kept: Vec<_> = previous.iter().enumerate().filter(|(_, p)| servers.failed(p) && !again(p)).collect();
+    let names: Vec<String> = kept.iter().map(|(_, p)| p.name.clone()).collect();
     // A new session may have taken a kept one's name.
-    let mut used = kept.clone();
+    let mut used = names.clone();
     for w in &mut workspaces {
-        if !unread(w) {
-            let name = unique_name(&w.name, &mut used);
-            if name != w.name {
-                name_as(w, name);
-            }
+        let name = unique_name(&w.name, &mut used);
+        if name != w.name {
+            name_as(w, name);
         }
     }
-    (workspaces, kept)
+    for (i, p) in kept {
+        workspaces.insert(i.min(workspaces.len()), p.clone());
+    }
+    (workspaces, names)
 }
 
 /// Keeps what the terminal cannot tell us from the same workspace in the previous version
-/// (`Workspace::is_same_as`): its color, its name there, and the command of a terminal tab with the
+/// (`same`): its color, its name there, and the command of a terminal tab with the
 /// same folder and title.
 pub fn carry_over(previous: &[Workspace], mut captured: Vec<Workspace>, current: Option<&str>) -> Vec<Workspace> {
     keep_names(previous, &mut captured, current);
     captured
         .into_iter()
         .map(|mut ws| {
-            let Some(prev) = previous.iter().find(|p| p.is_same_as(&ws, current)) else {
+            let Some(prev) = same(previous, &ws, current).map(|i| &previous[i]) else {
                 return ws;
             };
             if ws.color.is_none() {
@@ -247,6 +257,22 @@ mod tests {
                 open_ws("WB", "Beta", "/w/b", &[]),
             ],
         }
+    }
+
+    #[test]
+    fn a_session_0_2_1_saved_inside_another_server_is_found_by_its_id() {
+        let now = {
+            let mut open = open_state();
+            open.workspaces[0].id = "$0@17.60".into();
+            open.workspaces[0].tmux_socket = Some("/run/s".into());
+            capture(&open, &agents(vec![]), &["Alpha".into()]).unwrap().0
+        };
+        let mut old = now[0].clone();
+        (old.tmux_socket, old.cmux_workspace_id, old.color) = (None, Some("$0@17".into()), Some("red".into()));
+        let merged = merge(&[old.clone()], now.clone(), Some("/tmp/tmux-501/default"));
+        assert_eq!((merged.len(), merged[0].name.as_str(), merged[0].color.as_deref()), (1, "Alpha", Some("red")));
+        old.cmux_workspace_id = Some("$0@18".into());
+        assert_eq!(merge(&[old], now, Some("/tmp/tmux-501/default")).len(), 2, "a namesake elsewhere");
     }
 
     #[test]

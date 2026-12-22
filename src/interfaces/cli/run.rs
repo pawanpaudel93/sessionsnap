@@ -248,11 +248,15 @@ fn import(ctx: &Ctx, file: &str, name: Option<String>, map: &[String], message: 
 /// the snapshot as stored ("main" for `save Main`).
 fn committed(commit: Commit) -> Outcome {
     match commit {
-        Commit::Unchanged { snapshot: name, version } => Outcome::ok(
-            json!({"snapshot": name, "version": version, "changed": false}),
-            format!("{name}: no changes since v{version}"),
-        )
-        .with_exit(Exit::NothingToDo),
+        Commit::Unchanged { snapshot: name, version, warnings } => {
+            let mut json = json!({"snapshot": name, "version": version, "changed": false});
+            let mut text = format!("{name}: no changes since v{version}");
+            if !warnings.is_empty() {
+                text.extend(warnings.iter().map(|w| format!("\n  ! {w}")));
+                json["warnings"] = json!(warnings);
+            }
+            Outcome::ok(json, text).with_exit(Exit::NothingToDo)
+        }
         Commit::Saved { version: v, changes, warnings } => Outcome::ok(
             json!({
                 "snapshot": v.snapshot, "version": v.version, "changed": true, "message": v.message, "changes": changes,
@@ -290,8 +294,7 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
     let mut text: Vec<String> = open.workspaces.iter().map(line).collect();
     let mut out = json!({"live": open.live, "workspaces": rows});
     // What is missing here; a workspace's own warnings are about saving it.
-    let unread: Vec<&str> =
-        open.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.as_str()).collect();
+    let unread = open.not_read();
     if !unread.is_empty() {
         out["warnings"] = json!(unread);
         text.extend(unread.iter().map(|w| format!("! {w}")));
@@ -679,13 +682,12 @@ fn restore(
 fn plan_then_apply(ctx: &Ctx, source: PlanSource, plan_only: bool) -> Result<Outcome> {
     let plan = app::restore::prepare(ctx, source, plan_only)?;
     if plan.is_empty() {
-        let held = plan.skipped.iter().any(|s| s.ends_with("can't be read"));
         return Ok(Outcome::ok(
             json!({"plan": plan, "applied": false}),
             format!(
                 "{}\nNothing to restore{}",
                 human::plan(&plan),
-                if held { "." } else { ": everything is already open." }
+                if plan.held { "." } else { ": everything is already open." }
             ),
         )
         .with_exit(Exit::NothingToDo));
@@ -768,7 +770,15 @@ fn recent(
     if wants_plan {
         app::restore::require_terminal(ctx, plan_only)?;
     }
-    let (list, open) = app::sessions::recent(ctx, hours, agent)?;
+    let (list, open, not_read) = app::sessions::recent(ctx, hours, agent)?;
+    // Sessions on a server that can't be read may be listed here though they run.
+    let noted = |mut out: Outcome| {
+        if !not_read.is_empty() {
+            out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
+            out.json["warnings"] = json!(not_read);
+        }
+        out
+    };
     if list.is_empty() {
         let text = format!("No agent sessions from the last {hours}h are missing from {}.", ctx.terminal.name());
         // A plan was asked for: the same empty plan as `restore --plan` gives.
@@ -777,13 +787,13 @@ fn recent(
             out.text = text;
             return Ok(out);
         }
-        return Ok(Outcome::ok(json!({"sessions": []}), text).with_exit(Exit::NothingToDo));
+        return Ok(noted(Outcome::ok(json!({"sessions": []}), text)).with_exit(Exit::NothingToDo));
     }
     if !wants_plan {
         let total = list.len();
         let shown = &list[..limit.unwrap_or(total).min(total)];
         let rows: Vec<Value> = shown.iter().map(session_json).collect();
-        return Ok(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(shown, &open)));
+        return Ok(noted(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(shown, &open))));
     }
     plan_then_apply(ctx, app::restore::sessions_source(&list), plan_only)
 }

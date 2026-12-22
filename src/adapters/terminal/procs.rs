@@ -107,7 +107,7 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
             .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str().map(str::to_string))
             .filter_map(|link| Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_string()))
             .collect();
-        let folder = || std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        let folder = || std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(undeleted);
         servers.extend(
             parse_proc_net_unix(&table)
                 .into_iter()
@@ -117,6 +117,15 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Vec<Server>> {
         );
     }
     Ok(servers)
+}
+
+/// The folder of a `/proc/<pid>/cwd` link, which gets " (deleted)" after it once the folder is gone.
+#[cfg(target_os = "linux")]
+fn undeleted(folder: PathBuf) -> PathBuf {
+    match folder.to_str().and_then(|f| f.strip_suffix(" (deleted)")) {
+        Some(was) if !folder.exists() => was.into(),
+        _ => folder,
+    }
 }
 
 /// `pid` sees the same files as this process (the same mount namespace).
@@ -357,6 +366,17 @@ mod tests {
         let out = "p10\nf6\nn/private/tmp/tmux-501/default\nf7\nn->0x1234\np11\nf6\nn./s.sock\nf8\nn\n";
         let want = [(10, "/private/tmp/tmux-501/default"), (10, "->0x1234"), (11, "./s.sock")];
         assert_eq!(parse_lsof(out), want.map(|(p, n)| (p, n.to_string())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_gone_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("x (deleted)");
+        assert_eq!(undeleted(odd.clone()), dir.path().join("x"));
+        std::fs::create_dir(&odd).unwrap();
+        assert_eq!(undeleted(odd.clone()), odd, "really called that");
+        assert_eq!(undeleted("/w".into()), Path::new("/w"));
     }
 
     #[test]

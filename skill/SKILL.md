@@ -13,7 +13,9 @@ without flags (`sessionsnap agents --json` lists them). Inside tmux it saves and
 sessions instead (it uses the terminal it runs in; `--terminal cmux|tmux` picks one); there, a pane whose agent session can't be told
 is saved as a plain tab, and `save` says so. Sessions on every tmux server of the user are read (`tmux -S`,
 `-L`, another `TMUX_TMPDIR`), each with its server's `tmuxSocket`, and restored on that server. A server that
-can't be read is named in the `warnings` of `open`, `save` and plans: tell the user.
+can't be read is named in the `warnings` of `open`, `save`, `recent` and plans: tell the user. A plan with
+`"held": true` left out workspaces that may still be open on such a server, so an empty one doesn't mean that
+everything is open. `tmuxName` is a session's own name when another server's session has it too (`main (2)`).
 
 ## Rules
 

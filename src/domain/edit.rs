@@ -190,7 +190,8 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
             let open = ctx
                 .open
                 .ok_or_else(|| failure(Exit::TerminalUnreachable, "adding an open workspace needs cmux's state"))?;
-            let (mut captured, notes) = capture::capture(open, ctx.agents, std::slice::from_ref(w))?;
+            let (mut captured, notes) =
+                capture::capture(open, ctx.agents, std::slice::from_ref(w)).map_err(|e| open.unread_too(e))?;
             add_workspace(ws, captured.remove(0))?;
             return Ok(notes);
         }

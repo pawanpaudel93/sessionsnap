@@ -63,6 +63,10 @@ pub struct Plan {
     pub actions: Vec<Action>,
     pub skipped: Vec<String>,
     pub warnings: Vec<String>,
+    /// Some workspaces were left out because they may still be open on a tmux server that was not
+    /// read: an empty plan doesn't mean that everything is open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl Plan {
@@ -85,12 +89,14 @@ impl Plan {
 pub struct Placement {
     /// Its server can't be used, so it goes on the default one (its `tmux_socket` says so already).
     pub moved: BTreeSet<usize>,
-    /// Its server runs but can't be read: it may still be open there.
-    pub unreadable: BTreeSet<usize>,
+    /// It may still be open on its server, which was not read, for this reason.
+    pub held: BTreeMap<usize, &'static str>,
 }
 
 #[derive(Debug, Default)]
 pub struct Built {
+    /// Some were left closed only because their server was not read (`Placement::held`).
+    pub held: bool,
     /// The saved workspaces an action opens something of.
     pub opened: BTreeSet<usize>,
     pub actions: Vec<Action>,
@@ -233,8 +239,8 @@ pub fn build_actions_picked(
     let mut planned: HashSet<SessionRef> = HashSet::new();
     let mut b = Built::default();
     for (wi, ws) in saved.iter().enumerate() {
-        if placement.unreadable.contains(&wi) {
-            let why = "its tmux server runs but can't be read";
+        if let Some(why) = placement.held.get(&wi) {
+            b.held = true;
             b.skipped.extend(ws.tabs.iter().map(|t| format!("{} › {}: {why}", ws.name, t.title())));
             b.warnings.push(format!("{}: {why}, so it is not opened again: it may still be open there", ws.name));
             continue;
@@ -306,7 +312,8 @@ pub fn build_actions_picked(
                     b.opened.insert(wi);
                     b.actions.push(Action::AddTabs {
                         workspace_ref: live.reference.clone().unwrap_or_default(),
-                        workspace_name: live.name.clone(),
+                        // Not the number a namesake gives it, which depends on where this runs.
+                        workspace_name: live.tmux_name.as_ref().unwrap_or(&live.name).clone(),
                         tmux_socket: live.tmux_socket.clone(),
                         tabs,
                     });
@@ -341,19 +348,21 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
 /// its agents are never added to it (its shells alone are not opened twice).
 fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
-    if let Some(id) = &ws.cmux_workspace_id
-        // 0.2.1 and older saved IDs on other tmux servers without the server's process.
-        && let Some(w) = live.iter().copied().find(|w| {
-            &w.id == id
-                || (ws.tmux_socket.is_none() && w.id.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
-        })
-    {
-        return Some(w);
+    let name = |w: &'a OpenWorkspace| w.tmux_name.as_deref().unwrap_or(&w.name);
+    // Two servers started in one second number their sessions alike: an ID that isn't the saved one
+    // whole needs the name too.
+    let by_id = live.iter().copied().find(|w| {
+        ws.is_same_id(Some(&w.id)) && (ws.cmux_workspace_id.as_ref() == Some(&w.id) || name(w) == ws.session_name())
+    });
+    if by_id.is_some() {
+        return by_id;
     }
     let sessions: HashSet<SessionRef> = ws.tabs.iter().filter_map(Tab::session).collect();
     let best = live
         .iter()
         .copied()
+        // On its own server: an agent of it that was resumed elsewhere doesn't take the rest there.
+        .filter(|w| ws.tmux_socket.is_none() || w.tmux_socket == ws.tmux_socket)
         .map(|w| {
             let shared = w.tabs.iter().filter(|t| t.session().is_some_and(|s| sessions.contains(&s))).count();
             (w, shared)
@@ -368,11 +377,11 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Opti
     }
     // Saved without its server (0.2.1 and older, or cmux): on the one plain `tmux` reaches.
     let server = ws.tmux_socket.as_ref().or(open.servers.current.as_ref());
-    let name = |w: &'a OpenWorkspace| w.tmux_name.as_deref().unwrap_or(&w.name);
     let here = || live.iter().copied().filter(|w| w.tmux_socket.as_ref() == server);
     here()
         .find(|w| name(w) == ws.session_name())
-        .or_else(|| here().find(|w| name(w).eq_ignore_ascii_case(ws.session_name())))
+        // tmux tells `Main` and `main` apart; cmux, and what was saved without a server, don't.
+        .or_else(|| here().find(|w| ws.tmux_socket.is_none() && name(w).eq_ignore_ascii_case(ws.session_name())))
 }
 
 #[cfg(test)]

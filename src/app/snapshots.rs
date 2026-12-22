@@ -15,7 +15,8 @@ use crate::error::{Exit, failure};
 #[derive(Debug)]
 pub enum Commit {
     /// Nothing changed since `version` of `snapshot`; nothing was written.
-    Unchanged { snapshot: String, version: u32 },
+    /// `warnings`: what could not be read, so what may have changed unseen.
+    Unchanged { snapshot: String, version: u32, warnings: Vec<String> },
     /// A new version, the changes from the previous one, and problems worth showing.
     Saved { version: Box<Version>, changes: Vec<Change>, warnings: Vec<String> },
 }
@@ -103,6 +104,7 @@ fn save_as(
     let latest = if new { None } else { ctx.store.versions(name)?.last().copied() };
     let (previous, unreadable) = if new { (None, None) } else { newest_readable(ctx, name)? };
     let mut live = None;
+    let mut not_read = vec![];
     let mut read_at = String::new();
     let (workspaces, source, notes) = match from {
         Some(from) => {
@@ -140,6 +142,8 @@ fn save_as(
             let was_here = |w: &Workspace| w.tmux_socket.is_none() || w.tmux_socket == current;
             if scheduled
                 && current.is_some()
+                && !open.servers.current_runs
+                && !current.as_ref().is_some_and(|c| open.servers.unreadable.contains(c))
                 && !open.workspaces.iter().any(|w| w.tmux_socket == current)
                 && previous.as_ref().is_some_and(|p| p.workspaces.iter().any(was_here))
             {
@@ -148,7 +152,8 @@ fn save_as(
             if scheduled && open.workspaces.is_empty() {
                 return Err(failure(Exit::NothingToDo, format!("{terminal} shows no workspaces")));
             }
-            let (captured, mut notes) = capture(&open, &ctx.agents, only)?;
+            not_read = open.not_read();
+            let (captured, mut notes) = capture(&open, &ctx.agents, only).map_err(|e| open.unread_too(e))?;
             // Notes about what is open, minus those about workspaces this save leaves alone.
             let saved = |ws: &str| only.is_empty() || captured.iter().any(|w| w.name.eq_ignore_ascii_case(ws));
             let open_notes = open.warnings.iter().filter(|w| w.workspace.as_deref().is_none_or(saved));
@@ -205,6 +210,9 @@ fn save_as(
             return Err(e);
         }
     };
+    if let Commit::Unchanged { warnings, .. } = &mut result {
+        *warnings = not_read;
+    }
     if let (Some(captured), Some(mark)) = (live, &mark)
         && let Err(e) = super::known::record_live(&ctx.store, &ctx.agents, &captured, &read_at, mark)
         && let Commit::Saved { warnings, .. } = &mut result
@@ -270,7 +278,7 @@ pub fn commit(
         && !force
         && (p.workspaces == workspaces || crate::domain::model::only_adds_servers(&p.workspaces, &workspaces))
     {
-        return Ok(Commit::Unchanged { snapshot: p.snapshot.clone(), version: p.version });
+        return Ok(Commit::Unchanged { snapshot: p.snapshot.clone(), version: p.version, warnings: vec![] });
     }
     let changes = diff::diff(previous.map(|p| p.workspaces.as_slice()).unwrap_or(&[]), &workspaces);
     // A version is written only when something differs; with no tab added, removed, moved or

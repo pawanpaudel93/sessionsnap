@@ -8,9 +8,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::domain::flags::FlagCheck;
-use crate::domain::model::{SessionRef, Version};
+use crate::domain::model::{SessionRef, Version, Workspace};
 use crate::domain::schedule::Schedule;
 use crate::domain::terminal::TerminalKind;
+use crate::error::{exit_of, failure};
 use anyhow::Result;
 
 /// What is open in the terminal.
@@ -32,8 +33,67 @@ pub struct OpenState {
 pub struct Servers {
     /// The socket plain `tmux` uses here: the server this runs in, else the default one.
     pub current: Option<String>,
+    /// The current server runs, with or without sessions.
+    pub current_runs: bool,
     /// Sockets of servers that run but can't be read: what they hold may still be open.
     pub unreadable: Vec<String>,
+    /// Sockets of servers that run but were left out because the user said so.
+    pub not_asked: Vec<String>,
+    /// Servers could not be looked for: any but the current one may run.
+    pub unknown: bool,
+    /// The servers of `unreadable`, and those whose socket another server took.
+    pub unread: Vec<Unread>,
+    /// What runs on every server that was not read, for `domain::running` to find agents in.
+    pub processes: Vec<TabProcess>,
+    /// The agent sessions found there: open, in a tab that can't be named.
+    pub sessions: HashSet<SessionRef>,
+}
+
+/// A tmux server that runs but was not read: its process, its sockets, and when it started (seconds since the
+/// epoch; 0 when that can't be told), which a workspace's ID (`$0@<start>`, `$0@<start>.<process>`) holds too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unread {
+    pub pid: u32,
+    pub started: u64,
+    pub sockets: Vec<String>,
+}
+
+impl Servers {
+    /// Why a saved workspace may still be open on a server that was not read; None when its server
+    /// was read, or doesn't run.
+    pub fn may_hold(&self, w: &Workspace) -> Option<&'static str> {
+        let socket = w.tmux_socket.as_ref().or(self.current.as_ref())?;
+        let named = |id: &str| self.unread.iter().any(|u| u.sockets.contains(socket) && u.has(id));
+        if self.unreadable.contains(socket) || w.cmux_workspace_id.as_deref().is_some_and(named) {
+            Some("its tmux server runs but can't be read")
+        } else if self.unknown && Some(socket) != self.current.as_ref() {
+            Some("tmux's servers could not be looked for")
+        } else if self.not_asked.contains(socket) {
+            Some("its tmux server runs, but SESSIONSNAP_TMUX_SERVERS leaves it out")
+        } else {
+            None
+        }
+    }
+
+    /// Its server could not be read, or perhaps not found, though it was asked for: not a sign that
+    /// `w` is closed.
+    pub fn failed(&self, w: &Workspace) -> bool {
+        let asked = |s: &String| !self.not_asked.contains(s);
+        w.tmux_socket.as_ref().is_none_or(asked) && self.may_hold(w).is_some()
+    }
+}
+
+impl Unread {
+    /// The workspace `id`, saved from one of its sockets, was on this server.
+    fn has(&self, id: &str) -> bool {
+        let Some((_, server)) = id.split_once('@') else { return false };
+        // The process table's times are whole seconds, rounded.
+        let then = |s: &str| s.parse::<u64>().is_ok_and(|s| s.abs_diff(self.started) <= 2);
+        match server.split_once('.') {
+            Some((start, pid)) => pid.parse() == Ok(self.pid) && (then(start) || self.started == 0),
+            None => then(server),
+        }
+    }
 }
 
 /// Where a workspace saved from a tmux server reopens.
@@ -115,9 +175,23 @@ impl OpenTab {
 }
 
 impl OpenState {
-    /// Every agent session open in a tab.
+    /// Every agent session open in a tab, or on a tmux server that was not read.
     pub fn open_sessions(&self) -> HashSet<SessionRef> {
-        self.workspaces.iter().flat_map(|w| &w.tabs).filter_map(OpenTab::session).collect()
+        let tabs = self.workspaces.iter().flat_map(|w| &w.tabs).filter_map(OpenTab::session);
+        tabs.chain(self.servers.sessions.iter().cloned()).collect()
+    }
+
+    /// `e` about a workspace that isn't open, with what could not be read: it may be there.
+    pub fn unread_too(&self, e: anyhow::Error) -> anyhow::Error {
+        match self.not_read() {
+            unread if unread.is_empty() => e,
+            unread => failure(exit_of(&e), format!("{e:#} ({})", unread.join("; "))),
+        }
+    }
+
+    /// What could not be read at all, as opposed to a workspace's own warnings.
+    pub fn not_read(&self) -> Vec<String> {
+        self.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.clone()).collect()
     }
 }
 
@@ -295,4 +369,23 @@ pub trait Scheduler {
     fn install(&self, name: &str, schedule: &Schedule) -> Result<()>;
     /// Stops the saves of `name`; nothing to do when there are none.
     fn remove(&self, name: &str) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workspace_was_on_the_server_its_id_names() {
+        let server = Unread { pid: 60, started: 1700, sockets: vec![] };
+        for on in ["$0@1700.60", "$0@1701.60", "$3@1699", "$3@1702"] {
+            assert!(server.has(on), "{on}");
+        }
+        // Another process, the same number after a reboot, another time, or no tmux ID.
+        for other in ["$0@1700.61", "$0@9000.60", "$0@1703", "$0@", "$0", "WA", ""] {
+            assert!(!server.has(other), "{other}");
+        }
+        let undated = Unread { pid: 60, started: 0, sockets: vec![] };
+        assert!(undated.has("$0@1700.60") && !undated.has("$0@1700"));
+    }
 }

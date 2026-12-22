@@ -82,11 +82,21 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
     }
     trusted(folder, me)?;
     match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.file_type().is_socket() => Err(format!("{resolved} is not a socket")),
-        Ok(m) if m.uid() != me => Err(format!("another user owns the tmux socket {resolved}")),
-        Ok(_) => Ok(At::Socket),
+        Ok(m) => {
+            usable(m.file_type().is_socket(), m.uid(), me).map(|()| At::Socket).map_err(|e| format!("{resolved} {e}"))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => can_write(folder).map(|()| At::Nothing),
         Err(e) => Err(format!("can't look at the tmux socket {resolved}: {e}")),
+    }
+}
+
+/// Whether what is at a socket's path, owned by `owner`, is `me`'s own socket. Not even root's is
+/// used: in `/tmp` its owner is all that tells a socket from one another user put there.
+fn usable(is_socket: bool, owner: u32, me: u32) -> Result<(), &'static str> {
+    match is_socket {
+        false => Err("is not a socket"),
+        true if owner != me => Err("is another user's tmux socket"),
+        true => Ok(()),
     }
 }
 
@@ -193,7 +203,10 @@ mod tests {
         let _server = UnixListener::bind(&socket).unwrap();
         // The same files, seen by a user who doesn't own them.
         let why = check_as(text(&socket), getuid() + 1).unwrap_err();
-        assert!(why.starts_with("another user"), "{why}");
+        assert!(why.contains("another user"), "{why}");
+        assert_eq!(usable(true, 501, 501), Ok(()));
+        assert_eq!(usable(true, 502, 501), Err("is another user's tmux socket"));
+        assert_eq!(usable(true, 0, 501), Err("is another user's tmux socket"), "not even root's");
         let m = std::fs::symlink_metadata(&dir).unwrap();
         assert!(safe(&m, getuid()) && (getuid() == 0 || !safe(&m, getuid() + 1)));
     }

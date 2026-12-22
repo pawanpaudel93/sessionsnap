@@ -220,6 +220,7 @@ fn open_sessions(env: &common::Env, sessions: &[(&str, &str, &str, Option<&str>)
     let mut state = env.fake.state.borrow_mut();
     state.live = !sessions.is_empty();
     state.servers.current = Some(DEFAULT.into());
+    state.servers.current_runs = sessions.iter().any(|s| s.2 == DEFAULT);
     state.workspaces = sessions
         .iter()
         .map(|&(id, name, socket, agent)| {
@@ -381,6 +382,16 @@ fn a_scheduled_save_waits_for_the_default_server() {
         (o.exit, o.json["reason"].as_str()),
         (Exit::NothingToDo, Some("the default tmux server is not running"))
     );
+    // It runs but can't be read: saved, with its sessions as they were.
+    env.fake.state.borrow_mut().servers.unreadable = vec![DEFAULT.into()];
+    env.fake.state.borrow_mut().workspaces[0].git_branch = Some("fix".into());
+    env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(names(&env, "work"), ["main", "job"]);
+    env.fake.state.borrow_mut().servers.unreadable.clear();
+    // An empty default server is up: its sessions were closed.
+    env.fake.state.borrow_mut().servers.current_runs = true;
+    env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(names(&env, "work"), ["job"]);
     // One that never had a session on the default server doesn't wait for it.
     env.run(&["schedule", "add", "pipe", "--interval", "10m"]).unwrap();
     open_sessions(&env, &[("$1", "job", PIPE, None), ("$2", "more", PIPE, None)]);
@@ -399,4 +410,148 @@ fn renaming_a_numbered_session_renames_it_on_its_server() {
     open_sessions(&env, &[]);
     env.run(&["restore", "work", "--yes"]).unwrap();
     assert_eq!(on_servers(&env)[1], ("pipeline".to_string(), Some(PIPE.to_string())));
+}
+
+/// The names of the workspaces in the newest version of `snapshot`.
+fn names(env: &common::Env, snapshot: &str) -> Vec<String> {
+    let v = env.run(&["show", snapshot, "--json"]).unwrap().json;
+    v["version"]["workspaces"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Servers left out by choice, not found because the search failed, or without their socket: none
+/// of that means their sessions are closed.
+#[test]
+fn a_session_on_a_server_that_was_not_read_is_not_opened_again() {
+    use sessionsnap::ports::{Servers, Unread};
+    let current = || Servers { current: Some(DEFAULT.into()), current_runs: true, ..Default::default() };
+    let cases = [
+        (Servers { not_asked: vec![PIPE.into()], ..current() }, "SESSIONSNAP_TMUX_SERVERS leaves it out", false),
+        (Servers { unknown: true, ..current() }, "tmux's servers could not be looked for", true),
+        (
+            Servers { unread: vec![Unread { pid: 60, started: 17, sockets: vec![PIPE.into()] }], ..current() },
+            "job › login fix: its tmux server runs but can't be read",
+            true,
+        ),
+    ];
+    for (servers, why, kept) in cases {
+        let env = setup();
+        open_sessions(&env, &[("$0@16", "main", DEFAULT, None), ("$1@17.60", "job", PIPE, Some(A))]);
+        env.run(&["save", "work"]).unwrap();
+        open_sessions(&env, &[("$0@16", "main", DEFAULT, None)]);
+        env.fake.state.borrow_mut().servers = servers;
+        let o = env.run(&["restore", "work", "--yes"]).unwrap();
+        assert_eq!((o.exit, on_servers(&env).len()), (Exit::NothingToDo, 1), "{}", o.text);
+        assert_eq!(o.json["plan"]["held"], true);
+        assert!(o.json["plan"]["skipped"].to_string().contains(why), "{}", o.json);
+        assert!(!o.text.contains("everything is already open"), "{}", o.text);
+        assert_eq!(o.json["plan"]["warnings"].as_array().unwrap().len(), 1, "`main`'s server was read");
+        // Left out by choice, a save has only what it was asked for.
+        env.run(&["save", "work"]).unwrap();
+        assert_eq!(names(&env, "work").len(), if kept { 2 } else { 1 }, "{why}");
+    }
+}
+
+#[test]
+fn an_agent_running_on_a_server_that_was_not_read_is_open() {
+    use sessionsnap::ports::TabProcess;
+    let env = setup();
+    open_sessions(&env, &[("$1", "job", PIPE, Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    assert!(env.run(&["restore", "work", "--plan"]).unwrap().json["plan"].get("held").is_none());
+    open_sessions(&env, &[("$0", "main", DEFAULT, None)]);
+    let argv = ["claude", "--resume", A].map(String::from).to_vec();
+    env.fake.state.borrow_mut().servers.processes = vec![TabProcess { argv, started: std::time::SystemTime::now() }];
+    let o = env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(on_servers(&env).len(), 1, "{}", o.text);
+    let listed = env.run(&["sessions", "--json"]).unwrap().json["sessions"].clone();
+    let open: Vec<_> = listed.as_array().unwrap().iter().filter(|s| s["open"] == true).collect();
+    assert_eq!((open.len(), &open[0]["session"]["sessionId"]), (1, &A.into()));
+}
+
+#[test]
+fn an_agent_resumed_on_another_server_does_not_take_the_rest_there() {
+    use sessionsnap::testing::B;
+    let env = setup();
+    open_sessions(&env, &[("$1", "job", PIPE, Some(A))]);
+    let more = sessionsnap::testing::open_ws("x", "x", "/w/b", &[("b", "/w/b", Some(B))]).tabs;
+    env.fake.state.borrow_mut().workspaces[0].tabs.extend(more);
+    env.run(&["save", "work"]).unwrap();
+    open_sessions(&env, &[("$0", "main", DEFAULT, Some(A))]);
+    let plan = env.run(&["restore", "work", "--plan"]).unwrap().json;
+    let actions = plan["plan"]["actions"].as_array().unwrap();
+    assert_eq!((actions.len(), &actions[0]["action"]), (1, &"create-workspace".into()), "{plan}");
+    assert_eq!((&actions[0]["tmuxSocket"], &actions[0]["tabs"][0]["sessionId"]), (&PIPE.into(), &B.into()), "{plan}");
+}
+
+#[test]
+fn a_moved_session_takes_its_own_name_and_the_next_save_tells_them_apart() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "main (2)", "/tmp/gone/s", Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None)]);
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    let on_default = |name: &str| (name.to_string(), Some(DEFAULT.to_string()));
+    assert_eq!(on_servers(&env), [on_default("main"), on_default("main (2)")], "not a second `main` there");
+    env.run(&["save", "work"]).unwrap();
+    assert_eq!(names(&env, "work"), ["main", "main (2)"]);
+    assert_eq!(env.run(&["restore", "work", "--yes"]).unwrap().exit, Exit::NothingToDo);
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo);
+}
+
+#[test]
+fn opening_on_the_usual_server_from_inside_another_is_said() {
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "job", PIPE, None)]);
+    env.run(&["save", "work"]).unwrap();
+    let warnings = |current: &str| {
+        open_sessions(&env, &[]);
+        env.fake.state.borrow_mut().servers.current = Some(current.into());
+        env.run(&["restore", "work", "--plan"]).unwrap().json["plan"]["warnings"].clone()
+    };
+    let said = format!("main: opens on the tmux server at {DEFAULT}, not the one `tmux` reaches from here");
+    assert_eq!(warnings(PIPE), serde_json::json!([said]));
+    assert_eq!(warnings(DEFAULT), serde_json::json!([]), "`job` names its server in its own line");
+}
+
+#[test]
+fn a_plan_with_two_sessions_of_one_name_applies_from_inside_either_server() {
+    use sessionsnap::testing::B;
+    let env = setup();
+    let open = |inside: bool, agent: Option<&str>| {
+        let (a, b) = if inside { ("main (2)", "main") } else { ("main", "main (2)") };
+        open_sessions(&env, &[("$0", a, DEFAULT, Some(B)), ("$1", b, PIPE, agent)]);
+    };
+    open(false, Some(A));
+    env.run(&["save", "work"]).unwrap();
+    open(false, None);
+    let plan = env.run(&["restore", "work", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["action"], "add-tabs", "{plan}");
+    open(true, None);
+    env.run(&["apply", plan["plan"]["planId"].as_str().unwrap()]).unwrap();
+    assert_eq!(env.fake.launched.borrow().len(), 1);
+}
+
+#[test]
+fn what_could_not_be_read_is_said_even_when_there_is_nothing_else_to_say() {
+    use sessionsnap::ports::OpenWarning;
+    let env = setup();
+    open_sessions(&env, &[("$0", "main", DEFAULT, Some(A))]);
+    env.run(&["save", "work"]).unwrap();
+    assert!(env.run(&["save", "work"]).unwrap().json.get("warnings").is_none());
+    assert!(env.run(&["recent"]).unwrap().json.get("warnings").is_none());
+    env.fake.state.borrow_mut().warnings = vec![OpenWarning { workspace: None, message: "left out the server".into() }];
+    for args in [&["save", "work"][..], &["recent"]] {
+        let o = env.run(args).unwrap();
+        assert_eq!(o.json["warnings"], serde_json::json!(["left out the server"]), "{args:?}");
+        assert!(o.text.ends_with("! left out the server"), "{}", o.text);
+    }
+    // The workspace asked for may be on that server.
+    let edit = r#"[{"op":"ws-add-live","ws":"job"}]"#;
+    for e in [
+        env.run(&["save", "work", "-w", "job"]).unwrap_err(),
+        env.run_with_input(&["edit", "work", "--batch", "-"], edit).unwrap_err(),
+    ] {
+        assert!(e.to_string().ends_with("(left out the server)"), "{e}");
+        assert_eq!(sessionsnap::error::exit_of(&e), Exit::NotFound);
+    }
 }

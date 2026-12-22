@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
+use crate::domain::model::{SessionRef, canonical_id};
 use crate::ports::{AgentCatalog, AgentRef, OpenState, OpenWarning, SessionInfo, TabProcess};
 
 /// Launchers whose first argument is the agent's script (`node …/codex`).
@@ -36,7 +37,11 @@ pub fn identify(open: &mut OpenState, agents: &dyn AgentCatalog, now: SystemTime
             }
         }
     }
-    let taken: HashSet<String> = found.values().filter_map(|f| f.session.clone()).collect();
+    let elsewhere: Vec<Found> = open.servers.processes.iter().filter_map(|p| agent_of(p, agents)).collect();
+    let in_args = |f: &Found| f.session.clone();
+    let taken: HashSet<String> = found.values().chain(&elsewhere).filter_map(in_args).collect();
+    let sessions = elsewhere.iter().filter_map(|f| Some(SessionRef::new(f.kind, canonical_id(f.session.as_ref()?))));
+    open.servers.sessions = sessions.collect();
     // Each agent's history is read once per save, back to its earliest start among the tabs.
     let mut earliest: HashMap<&'static str, SystemTime> = HashMap::new();
     for f in found.values() {
