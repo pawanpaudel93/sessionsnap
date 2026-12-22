@@ -165,18 +165,28 @@ fn outside_containers(_pid: u32) -> bool {
     true
 }
 
-/// Process `pid` is in no container (or sandbox) that this one isn't in too. What can't be told is
-/// not taken for that.
+/// Process `pid` is in no container (or sandbox) that this one isn't in too.
 #[cfg(target_os = "linux")]
 fn outside_containers(pid: u32) -> bool {
-    let Ok(own) = view("self") else { return false };
-    match view(&pid.to_string()) {
-        Ok(its) => its == own,
-        // One with rights this process lacks: go by what every user can see.
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            Seen::of("self").zip(Seen::of(&pid.to_string())).is_some_and(|(own, its)| its.is_like(&own))
+    let pid = pid.to_string();
+    is_outside(&view("self"), &view(&pid), || Seen::of("self").zip(Seen::of(&pid)))
+}
+
+/// Whether a process with the view `its` is in no container that one with `own` isn't in too. One
+/// with rights this process lacks can't be looked at: then what every user can see of both decides.
+/// What can't be told is taken for a container.
+#[cfg(target_os = "linux")]
+fn is_outside(
+    own: &std::io::Result<View>,
+    its: &std::io::Result<View>,
+    seen: impl FnOnce() -> Option<(Seen, Seen)>,
+) -> bool {
+    match (own, its) {
+        (Ok(own), Ok(its)) => its == own,
+        (Ok(_), Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
+            seen().is_some_and(|(own, its)| its.is_like(&own))
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 
@@ -233,12 +243,17 @@ impl Seen {
 pub fn elsewhere(socket: &str, pid: &str) -> Option<u32> {
     let status = |pid: u32| procs::status(pid);
     let own = status(std::process::id())?;
+    // No one, when the server ended since it was asked.
+    let listener = peer(&connect(Path::new(socket))?.ok()?)?;
     // Who listens may be another process (systemd), or gone since.
-    let listener = connect(Path::new(socket)).and_then(Result::ok).and_then(|server| peer(&server));
-    let apart = listener.is_some_and(|l| l == 0 || status(l).is_some_and(|s| s.depth != own.depth));
-    let is_it = |s: Status| s.uid == own.uid && !s.ended && s.depth == own.depth;
-    let here = !apart && pid.parse().ok().and_then(status).is_some_and(is_it);
-    (!here).then_some(listener.unwrap_or(0))
+    let apart = listener == 0 || status(listener).is_some_and(|s| s.depth != own.depth);
+    // A server may be another user's that lets this one in.
+    let is_it = |pid: u32| {
+        let mine = |s: Status| !s.ended && s.depth == own.depth && (pid == listener || s.uid == own.uid);
+        status(pid).is_some_and(mine)
+    };
+    let here = !apart && pid.parse().is_ok_and(is_it);
+    (!here).then_some(listener)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -457,8 +472,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_process_with_a_view_of_its_own_is_in_a_container() {
+        let view = |pids: &str, users: Option<&str>, root| {
+            Ok(View { pids: Some(pids.into()), users: users.map(PathBuf::from), root: (1, root) })
+        };
+        let unseen = || -> Option<(Seen, Seen)> { panic!("its view tells") };
+        let own = view("pid:[1]", Some("user:[1]"), 2);
+        assert!(is_outside(&own, &view("pid:[1]", Some("user:[1]"), 2), unseen));
+        assert!(!is_outside(&own, &view("pid:[9]", Some("user:[1]"), 2), unseen), "processes");
+        assert!(!is_outside(&own, &view("pid:[1]", Some("user:[9]"), 2), unseen), "users");
+        assert!(!is_outside(&own, &view("pid:[1]", Some("user:[1]"), 9), unseen), "root folder");
+        assert!(is_outside(&view("pid:[1]", None, 2), &view("pid:[1]", None, 2), unseen), "a kernel without them");
+        // It can't be looked at.
+        let denied = || Err(ErrorKind::PermissionDenied.into());
+        let both = |change: fn(&mut Seen)| {
+            let own = Seen::of("self").unwrap();
+            let mut its = own.clone();
+            change(&mut its);
+            Some((own, its))
+        };
+        assert!(is_outside(&own, &denied(), || both(|_| {})));
+        assert!(!is_outside(&own, &denied(), || both(|s| s.status.depth += 1)));
+        assert!(!is_outside(&own, &denied(), || None));
+        assert!(!is_outside(&own, &Err(ErrorKind::NotFound.into()), unseen), "gone");
+        assert!(!is_outside(&denied(), &own, unseen));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_process_with_more_rights_is_told_by_what_all_can_see() {
-        let own = Seen::of("self").unwrap();
+        let mut own = Seen::of("self").unwrap();
+        own.status.uid = 501;
         let its = |change: fn(&mut Seen)| {
             let mut its = own.clone();
             change(&mut its);
@@ -481,7 +525,7 @@ mod tests {
         let _server = UnixListener::bind(&socket).unwrap();
         let own = std::process::id();
         assert_eq!(elsewhere(text(&socket), &own.to_string()), None, "whatever its program is called");
-        assert_eq!(elsewhere(text(&dir.join("gone")), &own.to_string()), None);
+        assert_eq!(elsewhere(text(&dir.join("gone")), "x"), None, "it ended");
         for pid in ["4294967295", "", "x"] {
             assert_eq!(elsewhere(text(&socket), pid), Some(own), "{pid:?}");
         }

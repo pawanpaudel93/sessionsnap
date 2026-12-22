@@ -15,7 +15,9 @@ impl Servers {
             // Saved by 0.2.1 or older. Without an ID it was never open: recovered sessions, an import.
             None => id.and(self.current.as_ref())?,
         };
-        if id.is_some_and(|id| self.unread.iter().any(|u| u.had(id, socket))) {
+        // One whose sockets can't be told isn't at a socket that another answered on.
+        let free = !self.read.contains(socket);
+        if id.is_some_and(|id| self.unread.iter().any(|u| u.had(id, socket, free))) {
             return Some(UNREADABLE);
         }
         self.not_read_at(socket)
@@ -46,15 +48,17 @@ impl Servers {
 impl Unread {
     /// The workspace `id` (`$0@<start>`, or `$0@<start>.<process>` off the usual socket), saved at
     /// `socket`, was on this server. The process and start time are enough, since a link in its path
-    /// may point elsewhere now; so are the process and socket, since a clock may have been set.
-    fn had(&self, id: &str, socket: &str) -> bool {
+    /// may point elsewhere now; so are the process and socket, since a clock may have been set. With no
+    /// process in the ID, a server whose sockets can't be told is it by its start, if `socket` is
+    /// `free` (no other server was read there).
+    fn had(&self, id: &str, socket: &str, free: bool) -> bool {
         let Some((_, server)) = id.split_once('@') else { return false };
         let here = self.sockets.iter().any(|s| s == socket);
         // The process table's times are whole seconds, rounded.
         let then = |s: &str| s.parse::<u64>().is_ok_and(|s| s.abs_diff(self.started) <= 2);
         match server.split_once('.') {
             Some((start, pid)) => pid.parse() == Ok(self.pid) && (here || then(start)),
-            None => here && then(server),
+            None => (here || (free && self.sockets.is_empty())) && then(server),
         }
     }
 }
@@ -67,17 +71,26 @@ mod tests {
     fn a_workspace_was_on_the_server_its_id_names() {
         let server = |started| Unread { pid: 60, started, sockets: vec!["/a/s".into()] };
         for id in ["$0@1700.60", "$0@1701.60", "$3@1699", "$3@1702", "$0@9000.60"] {
-            assert!(server(1700).had(id, "/a/s"), "{id}");
+            assert!(server(1700).had(id, "/a/s", false), "{id}");
         }
         for other in ["$0@1700.61", "$0@1703", "$0@", "$0", "WA", ""] {
-            assert!(!server(1700).had(other, "/a/s"), "{other}");
+            assert!(!server(1700).had(other, "/a/s", true), "{other}");
         }
         // Its path is another now: the process and its start say it is the same server.
-        assert!(server(1700).had("$0@1700.60", "/b/s"));
+        assert!(server(1700).had("$0@1700.60", "/b/s", true));
         for other in ["$0@9000.60", "$0@1700"] {
-            assert!(!server(1700).had(other, "/b/s"), "{other}: a process ID used again, or another server");
+            assert!(!server(1700).had(other, "/b/s", true), "{other}: a process ID used again, or another server");
         }
-        assert!(server(0).had("$0@1700.60", "/a/s") && !server(0).had("$0@1700", "/a/s"));
+        assert!(server(0).had("$0@1700.60", "/a/s", true) && !server(0).had("$0@1700", "/a/s", true));
+        // One whose sockets can't be told: any that isn't known to be another's.
+        let hidden = Unread { sockets: vec![], ..server(1700) };
+        for id in ["$0@1700.60", "$0@1701"] {
+            assert!(hidden.had(id, "/a/s", true), "{id}");
+        }
+        assert!(hidden.had("$0@1700.60", "/a/s", false) && !hidden.had("$0@1700", "/a/s", false));
+        for other in ["$0@9000.60", "$0@1700.61", "$0@1703"] {
+            assert!(!hidden.had(other, "/a/s", true), "{other}");
+        }
     }
 
     #[test]

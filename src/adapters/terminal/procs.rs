@@ -30,6 +30,7 @@ pub struct Found {
     pub servers: Vec<Server>,
     /// Processes of servers whose sockets can't be told: Linux shows them only of a process with no
     /// more rights than this one (a setgid tmux has more, and so has one started by a desktop login).
+    /// `servers` has the ones they may be on.
     pub hidden: Vec<u32>,
 }
 
@@ -194,10 +195,8 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Found> {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 let here = status(std::process::id()).map(|s| s.depth);
                 if status(pid).is_some_and(|s| s.name.contains(": s") && Some(s.depth) == here) {
-                    match named(pid) {
-                        found if found.is_empty() => hidden.push(pid),
-                        found => servers.extend(found),
-                    }
+                    hidden.push(pid);
+                    servers.extend(named(pid));
                 }
                 continue;
             }
@@ -244,7 +243,9 @@ fn named(pid: u32) -> Vec<Server> {
     let table = std::fs::read("/proc/self/net/unix").unwrap_or_default();
     let listed = parse_proc_net_unix(&String::from_utf8_lossy(&table));
     let mut paths: Vec<String> = listed.into_iter().map(|(_, path)| path).collect();
-    paths.retain(|path| is_named(path, &argv, crate::adapters::getuid()) && Path::new(path).exists());
+    // A relative one is relative to a folder that can't be told.
+    let plain = |path: &str| path.starts_with('/') && !crate::domain::model::has_control(path);
+    paths.retain(|p| plain(p) && is_named(p, &argv, crate::adapters::getuid()) && Path::new(p).exists());
     paths.into_iter().map(|socket| Server { pid, socket }).collect()
 }
 

@@ -41,8 +41,23 @@ pub trait Runner {
 }
 
 /// What `run_bare` leaves of the environment: enough to find and start a program (or a wrapper of
-/// it), and nothing secret.
-const BARE_ENV: [&str; 7] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH"];
+/// it: a version manager's shim looks in its own folder), and nothing secret.
+const BARE_ENV: [&str; 14] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "ASDF_DATA_DIR",
+    "MISE_DATA_DIR",
+];
 
 pub struct ProcessRunner;
 
@@ -153,6 +168,9 @@ mod tests {
         // cargo gives the tests many.
         let extra = |l: &&str| l.split_once('=').is_some_and(|(name, _)| !BARE_ENV.contains(&name));
         assert_eq!(env.lines().find(extra), None);
+        for secret in ["SSH_AUTH_SOCK", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "TMUX", "DBUS_SESSION_BUS_ADDRESS"] {
+            assert!(!BARE_ENV.contains(&secret), "{secret}");
+        }
     }
 
     /// A program that exits but leaves a child holding its output open: the wait for that output

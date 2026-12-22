@@ -60,6 +60,7 @@ pub struct Servers {
 pub struct Unread {
     pub pid: u32,
     pub started: u64,
+    /// None when they can't be told.
     pub sockets: Vec<String>,
 }
 

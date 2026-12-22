@@ -243,7 +243,7 @@ is gone, or another user owns or could replace it (a tmux client gives the serve
 whole environment, so sessionsnap never connects to one that isn't yours). A server that runs but
 can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
 again: it may still be open there. So does what was saved from other servers when they can't be
-looked for. A server in a container (or sandbox) that shares its socket with this machine is not read
+looked for. On Linux, a server in a container (or sandbox) that shares its socket with this machine is not read
 either, so that what runs there can't get your environment: run sessionsnap in that container to save its
 sessions. Only the one plain `tmux` reaches is read wherever it runs, as `tmux ls` would; which agents run
 there can't be seen from outside, so a save keeps the ones it has and a restore doesn't add them again.
@@ -450,8 +450,8 @@ Snapshots are user-editable files whose contents end up as commands in a shell, 
   socket that you own, in folders that only you, root or their group can change (or sticky ones, like
   `/tmp`), and never to one named in a snapshot without that check. On Linux it also asks the kernel who
   answers there, and doesn't connect tmux to a server in another container or sandbox, unless it is the
-  one plain `tmux` reaches. Reading a server on another socket hands it nothing secret; only opening a
-  session there gives it your environment, which tmux makes the session with.
+  one plain `tmux` reaches. Reading a server on another socket hands it nothing secret; only opening
+  something there gives it your environment, which tmux makes a new session with.
 - Environment variables from cmux's state are never stored. Of an agent's flags, only those on its
   allow-list are saved; every other known flag (`--append-system-prompt`, `-c mcp_servers…`, …) is
   left out, and `save` names what it left out. A flag sessionsnap doesn't know (`--api-key`,
