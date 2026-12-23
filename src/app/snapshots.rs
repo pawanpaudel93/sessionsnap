@@ -141,19 +141,13 @@ fn save_as(
                 };
                 return Err(failure(Exit::NothingToDo, why));
             }
-            // After a reboot another tmux server may be up first: its sessions alone would hide the
-            // ones to bring back behind a newer version.
             let current = open.servers.current.clone();
-            let was_here = |w: &Workspace| w.tmux_socket.is_none() || w.tmux_socket == current;
-            if scheduled
-                && current.is_some()
-                && !open.servers.current_runs
-                && !current.as_ref().is_some_and(|c| open.servers.unreadable.contains(c))
-                && !open.workspaces.iter().any(|w| w.tmux_socket == current)
-                && previous.as_ref().is_some_and(|p| p.workspaces.iter().any(was_here))
-            {
-                return Err(failure(Exit::NothingToDo, "the default tmux server is not running"));
-            }
+            // After a reboot another tmux server may be up first: without the default one's sessions,
+            // an automatic version would hide what there is to bring back.
+            let down = scheduled && current.is_some() && !open.servers.current_runs;
+            let waits = |w: &Workspace| {
+                down && (w.tmux_socket.is_none() || w.tmux_socket == current) && !open.servers.failed(w)
+            };
             if scheduled && open.workspaces.is_empty() {
                 return Err(failure(Exit::NothingToDo, format!("{terminal} shows no workspaces")));
             }
@@ -189,9 +183,12 @@ fn save_as(
                 Some(p) => {
                     let mut captured = carry_over(p, captured, current.as_deref());
                     notes.extend(unseen(keep_unseen(p, &mut captured, &open.servers)));
-                    let (all, kept, replaced) = keep_unread(p, captured, &open.servers);
-                    let kept =
-                        kept.iter().map(|w| format!("{w}: its tmux server can't be read, so it stays as it was"));
+                    let (all, kept, replaced) = keep_unread(p, captured, &open.servers, &waits);
+                    let waiting: Vec<&str> = p.iter().filter(|w| waits(w)).map(|w| w.name.as_str()).collect();
+                    let kept = kept.iter().map(|w| {
+                        let why = if waiting.contains(&w.as_str()) { "isn't running" } else { "can't be read" };
+                        format!("{w}: its tmux server {why}, so it stays as it was")
+                    });
                     notes.extend(kept);
                     notes.extend(replaced.iter().map(|w| {
                         format!("{w}: a new session has its name, so it is saved instead; the old one may still run on the server that can't be read")

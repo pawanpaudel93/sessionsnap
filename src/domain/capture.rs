@@ -244,18 +244,19 @@ fn keep_names(previous: &[Workspace], captured: &mut [Workspace], current: Optio
 }
 
 /// For a full save: `workspaces` with those of `previous` on a tmux server that runs but can't be
-/// read now, where they were: leaving them out would save them as closed. Returns their names too, and
-/// those of the ones a new session takes the place of.
+/// read now, or that `waits` says to keep, where they were: leaving them out would save them as
+/// closed. Returns their names too, and those of the ones a new session takes the place of.
 pub fn keep_unread(
     previous: &[Workspace],
     mut workspaces: Vec<Workspace>,
     servers: &Servers,
+    waits: &dyn Fn(&Workspace) -> bool,
 ) -> (Vec<Workspace>, Vec<String>, Vec<String>) {
     // Unless a newer server on its socket has a session of that name: the two would be one.
     let again = |p| workspaces.iter().any(|w| same(std::slice::from_ref(p), w, servers.current.as_deref()).is_some());
-    let unread = previous.iter().enumerate().filter(|(_, p)| servers.failed(p));
+    let unread = previous.iter().enumerate().filter(|(_, p)| servers.failed(p) || waits(p));
     let (replaced, kept): (Vec<_>, Vec<_>) = unread.partition(|(_, p)| again(p));
-    let replaced: Vec<String> = replaced.iter().map(|(_, p)| p.name.clone()).collect();
+    let replaced = replaced.iter().filter(|(_, p)| servers.failed(p)).map(|(_, p)| p.name.clone()).collect();
     let names: Vec<String> = kept.iter().map(|(_, p)| p.name.clone()).collect();
     // A new session may have taken a kept one's name: it is numbered around all the others.
     let is_kept = |name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
@@ -363,7 +364,7 @@ mod tests {
         let had = [on("main", None, "/d", "$0@1"), on("main (2)", Some("main"), "/a/s", "$0@2.7")];
         let now = vec![on("main", None, "/d", "$0@1"), on("main (2)", Some("main"), "/b/s", "$0@3.8")];
         let servers = Servers { current: Some("/d".into()), unreadable: vec!["/a/s".into()], ..Default::default() };
-        let all = keep_unread(&had, carry_over(&had, now, Some("/d")), &servers).0;
+        let all = keep_unread(&had, carry_over(&had, now, Some("/d")), &servers, &|_| false).0;
         let main = || Some("main".to_string());
         assert_eq!(called(&all), [("main".into(), None), ("main (2)".into(), main()), ("main (3)".into(), main())]);
         // Two sessions that were one: only the first keeps the name.

@@ -173,8 +173,9 @@ in your home folder, with a warning.
 An automatic snapshot is saved every interval (by launchd on macOS, a systemd user timer on Linux) from the terminal it was added
 in (cmux or tmux), even when sessionsnap isn't running. A run with no changes writes nothing, so its
 history holds one version per change. Runs are skipped while that terminal is not running or shows
-no workspaces, or while tmux's default server is down and only others run (after a reboot, say), when
-the snapshot has sessions of the default one. After a reboot, a run that starts before you restore saves
+no workspaces. While tmux's default server is down and only others run (after a reboot, say), a run saves
+those and keeps the default one's sessions as they were, also ones you closed, until that server runs
+again (`schedule run` by hand inside another tmux server saves only the servers that run). After a reboot, a run that starts before you restore saves
 what is open then: if that is not everything, restore the version before it (`restore <name>@<v>`). A run from another terminal (`schedule run` by hand
 inside the other one) is skipped too. cmux, in its default socket mode, only answers programs started inside it, so a
 scheduled run (started by launchd) saves from the state cmux writes every few seconds, and says so.

@@ -35,8 +35,8 @@ All notable changes to sessionsnap are listed here. The format follows
 - tmux: an agent that tmux runs directly (`tmux new-session 'claude …'`), with no shell, is found.
 - Web UI: saving, updating and starting an automatic snapshot show what was left out, as the CLI does.
 - The question before a restore shows control characters in a workspace's or tab's name as text.
-- tmux: an automatic snapshot is skipped while the default server is down and only others run (after
-  a reboot, say), instead of saving a version without its sessions.
+- tmux: while the default server is down and only others run (after a reboot, say), an automatic
+  snapshot keeps the default one's sessions as they were and saves the rest.
 
 ## [0.2.1] - 2026-11-12
 

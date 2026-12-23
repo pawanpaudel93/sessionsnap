@@ -601,17 +601,27 @@ fn a_version_without_sockets_works_as_it_did() {
 }
 
 #[test]
-fn a_scheduled_save_waits_for_the_default_server() {
+fn a_scheduled_save_keeps_the_default_servers_sessions_while_it_is_down() {
     let env = setup();
     open_sessions(&env, &[("$0", "main", DEFAULT, None), ("$1", "job", PIPE, None)]);
     env.run(&["schedule", "add", "work", "--interval", "10m"]).unwrap();
-    // After a reboot, only the pipeline's server is up yet.
+    // After a reboot, only the pipeline's server is up yet: nothing changed, though `main` isn't open.
     open_sessions(&env, &[("$1", "job", PIPE, None)]);
-    let o = env.run(&["schedule", "run", "work"]).unwrap();
-    assert_eq!(
-        (o.exit, o.json["reason"].as_str()),
-        (Exit::NothingToDo, Some("the default tmux server is not running"))
-    );
+    let run = || env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(run().exit, Exit::NothingToDo);
+    // What the others open and close is saved, with the default one's sessions as they were.
+    open_sessions(&env, &[("$2", "more", PIPE, None), ("$3", "main", PIPE, None)]);
+    let o = run();
+    assert_eq!(o.exit, Exit::Ok, "{}", o.json);
+    assert!(o.json.to_string().contains("main: its tmux server isn't running, so it stays as it was"), "{}", o.json);
+    assert_eq!(names(&env, "work"), ["main", "more", "main (2)"]);
+    assert_eq!(run().exit, Exit::NothingToDo, "again: nothing changed");
+    // By hand, only what is open is saved.
+    env.run(&["save", "hand", "--from", "work"]).unwrap();
+    env.run(&["save", "hand"]).unwrap();
+    assert_eq!(names(&env, "hand").len(), 2);
+    open_sessions(&env, &[("$1", "job", PIPE, None)]);
+    run();
     // It runs but can't be read: saved, with its sessions as they were.
     env.fake.state.borrow_mut().servers.unreadable = vec![DEFAULT.into()];
     env.fake.state.borrow_mut().workspaces[0].git_branch = Some("fix".into());
@@ -628,6 +638,47 @@ fn a_scheduled_save_waits_for_the_default_server() {
     env.run(&["schedule", "run", "pipe"]).unwrap();
     let v = env.run(&["show", "pipe", "--json"]).unwrap().json;
     assert_eq!(v["version"]["workspaces"].as_array().unwrap().len(), 2);
+}
+
+/// Takes from every version of `snapshot` what 0.2.1 didn't save: the socket and the server's process.
+fn as_saved_by_0_2_1(env: &common::Env, snapshot: &str) {
+    for f in std::fs::read_dir(env.dir.path().join("store/snapshots").join(snapshot)).unwrap() {
+        let path = f.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        for w in v["workspaces"].as_array_mut().into_iter().flatten() {
+            let id = w["cmuxWorkspaceId"].as_str().unwrap().split('.').next().unwrap().to_string();
+            w["cmuxWorkspaceId"] = id.into();
+            w.as_object_mut().unwrap().remove("tmuxSocket").unwrap();
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+}
+
+/// Saved by 0.2.1 from inside another server: no socket, but its ID says that it is open there.
+#[test]
+fn a_scheduled_save_by_an_older_version_inside_another_server_goes_on() {
+    let env = setup();
+    open_sessions(&env, &[("$0@17.60", "job", PIPE, None)]);
+    env.run(&["schedule", "add", "work", "--interval", "10m"]).unwrap();
+    as_saved_by_0_2_1(&env, "work");
+    open_sessions(&env, &[("$0@17.60", "job", PIPE, None), ("$1@17.60", "more", PIPE, None)]);
+    let o = env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(o.exit, Exit::Ok);
+    assert!(!o.json.to_string().contains("can't be read"), "it is open: {}", o.json);
+    assert_eq!(names(&env, "work"), ["job", "more"], "each once");
+}
+
+/// Both servers started in one second, so what 0.2.1 saved of `main` fits the ID of `job` too.
+#[test]
+fn a_scheduled_save_tells_servers_started_together_apart() {
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "main", DEFAULT, None)]);
+    env.run(&["schedule", "add", "work", "--interval", "10m"]).unwrap();
+    as_saved_by_0_2_1(&env, "work");
+    open_sessions(&env, &[("$0@17.60", "job", PIPE, None)]);
+    env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(names(&env, "work"), ["main", "job"]);
 }
 
 #[test]
