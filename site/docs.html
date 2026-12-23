@@ -262,6 +262,15 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               <code translate="no">schedule edit</code> from a shell with the new one, or remove the
               schedule and add it again.
             </p>
+            <p>
+              A pipeline that starts a new tmux server for each job adds a version at almost every run, so
+              the newest 50 can cover only about a day at <code translate="no">30m</code>. Keep more with
+              <code translate="no">sessionsnap schedule edit &lt;name&gt; --keep 500</code>, or save only the
+              default server with
+              <code translate="no">SESSIONSNAP_TMUX_SERVERS=current sessionsnap schedule edit &lt;name&gt; --interval 30m</code>
+              (later <code translate="no">schedule edit</code> and <code translate="no">start</code> need the
+              variable too).
+            </p>
             <div class="table-wrap">
               <table class="data-table stack">
                 <thead>

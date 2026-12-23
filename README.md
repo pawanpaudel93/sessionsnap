@@ -204,6 +204,15 @@ them. A schedule runs with the `PATH`, `TMUX_TMPDIR` and `SESSIONSNAP_*` variabl
 last added, edited or started it: after moving tools off that `PATH`, run `schedule edit` from a
 shell with the new one, or remove the schedule and add it again.
 
+A pipeline that starts a new tmux server for each job adds a version at almost every run, so the newest 50
+can cover only about a day at `30m`, and older ones are deleted. Keep more of them, or save only the
+default server (later `schedule edit` and `start` need the variable too):
+
+```sh
+sessionsnap schedule edit work --keep 500
+SESSIONSNAP_TMUX_SERVERS=current sessionsnap schedule edit work --interval 30m
+```
+
 ### Scripting and agents
 
 Every command takes `--json` (one compact line when piped, indented at a terminal) and `--yes`
