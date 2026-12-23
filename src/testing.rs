@@ -161,6 +161,7 @@ pub fn open_ws(id: &str, name: &str, cwd: &str, tabs: &[(&str, &str, Option<&str
         pinned: false,
         tmux_socket: None,
         tmux_name: None,
+        was: None,
         tabs: tabs
             .iter()
             .enumerate()
@@ -323,6 +324,13 @@ impl Terminal for FakeTerminal {
         ws.tabs = tabs.iter().map(open_tab).collect();
         state.workspaces.push(ws);
         Ok(format!("workspace:{id}"))
+    }
+
+    fn mark_moved(&self, workspace_ref: &str, was: &str) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        let ws = state.workspaces.iter_mut().find(|w| w.reference.as_deref() == Some(workspace_ref));
+        ws.ok_or_else(|| anyhow::anyhow!("no workspace {workspace_ref}"))?.was = Some(was.into());
+        Ok(())
     }
 
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> anyhow::Result<()> {

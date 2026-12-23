@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::Ctx;
 use crate::adapters::store::lock::Lock;
-use crate::domain::capture::{capture, carry_over, keep_unread, keep_unseen, merge};
+use crate::domain::capture::{capture, carry_over, follow, keep_unread, keep_unseen, merge};
 use crate::domain::diff::{self, Change};
 use crate::domain::edit;
 use crate::domain::model::{Source, Version, Workspace, map_folders, parse_ref, validate_name, validate_new_name};
@@ -159,6 +159,7 @@ fn save_as(
             }
             not_read = open.not_read();
             let (captured, mut notes) = capture(&open, &ctx.agents, only).map_err(|e| open.unread_too(e))?;
+            follow(before.as_deref_mut().unwrap_or_default(), &open, &captured);
             // Notes about what is open, minus those about workspaces this save leaves alone.
             let saved = |ws: &str| only.is_empty() || captured.iter().any(|w| w.name.eq_ignore_ascii_case(ws));
             let open_notes = open.warnings.iter().filter(|w| w.workspace.as_deref().is_none_or(saved));

@@ -220,6 +220,7 @@ mod tests {
                 pinned: false,
                 tmux_socket: None,
                 tmux_name: None,
+                was: None,
                 tabs,
             }],
             ..Default::default()

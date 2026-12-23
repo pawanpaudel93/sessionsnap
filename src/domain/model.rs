@@ -124,6 +124,13 @@ impl Workspace {
         saved == id || (self.tmux_socket.is_none() && id.strip_prefix(saved).is_some_and(|r| r.starts_with('.')))
     }
 
+    /// What a session opened for it on another server than its own is marked with: its name here and
+    /// its ID, since a copy has the same ID.
+    pub fn mark(&self) -> Option<String> {
+        let id = self.cmux_workspace_id.as_ref()?;
+        Some(format!("{} {id}", self.name)).filter(|mark| !has_control(mark))
+    }
+
     /// `captured` is on this saved workspace's tmux server. One saved without its server was on
     /// `current`, the one plain `tmux` reaches (None for cmux, which has none).
     pub fn on_server_of(&self, captured: &Workspace, current: Option<&str>) -> bool {

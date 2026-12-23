@@ -1,7 +1,8 @@
 //! Which saved workspaces may still be open on a tmux server that runs but was not read.
 
 use crate::domain::model::Workspace;
-use crate::ports::{Servers, Unread};
+use crate::error::{exit_of, failure};
+use crate::ports::{OpenState, OpenWorkspace, Servers, Unread};
 
 const UNREADABLE: &str = "its tmux server runs but can't be read";
 
@@ -45,6 +46,28 @@ impl Servers {
     pub fn failed(&self, w: &Workspace) -> bool {
         let asked = !self.only_current || w.tmux_socket.is_none() || w.tmux_socket == self.current;
         asked && self.may_hold(w).is_some()
+    }
+}
+
+impl OpenState {
+    /// The session a restore opened for the saved `w` on another server than its own, unless `w` is
+    /// open on its own (again).
+    pub fn moved(&self, w: &Workspace) -> Option<&OpenWorkspace> {
+        let name = |o: &OpenWorkspace| o.tmux_name.as_deref().unwrap_or(&o.name) == w.session_name();
+        let mark = w.mark()?;
+        let found = self.workspaces.iter().find(|o| o.was.as_ref() == Some(&mark))?;
+        let back = |o: &OpenWorkspace| w.is_same_id(Some(&o.id)) || (o.tmux_socket == w.tmux_socket && name(o));
+        // On the default server, where it was moved to, a namesake is another session.
+        let away = found.tmux_socket != w.tmux_socket;
+        (!away || !self.workspaces.iter().any(back)).then_some(found)
+    }
+
+    /// `e` about a workspace that isn't open, with what could not be read: it may be there.
+    pub fn unread_too(&self, e: anyhow::Error) -> anyhow::Error {
+        match self.not_read() {
+            unread if unread.is_empty() => e,
+            unread => failure(exit_of(&e), format!("{e:#} ({})", unread.join("; "))),
+        }
     }
 }
 
@@ -115,6 +138,7 @@ mod tests {
         let (other, own) = (ws(Some("/a/s"), Some("$0@17.60")), ws(Some("/d"), Some("$0@17")));
         assert!(chosen.may_hold(&other).is_some() && !chosen.failed(&other));
         assert!(chosen.may_hold(&own).is_some() && chosen.failed(&own));
+        assert!(chosen.failed(&ws(None, Some("$0@17"))), "0.2.1's, on the current server");
         chosen.only_current = false;
         assert!(chosen.failed(&other));
         // Another server took the socket: what the one before had may still be open, unless the one

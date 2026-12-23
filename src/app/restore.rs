@@ -258,7 +258,7 @@ pub fn apply_plan(
     let mut steps = vec![];
     for action in &plan.actions {
         match action {
-            Action::CreateWorkspace { name, cwd, tmux_socket, tmux_name, tabs, windows } => {
+            Action::CreateWorkspace { name, cwd, tmux_socket, tmux_name, moved_from, tabs, windows } => {
                 let mut launches: Vec<LaunchTab> = tabs.iter().map(launch).collect();
                 split_into(&mut launches, windows);
                 steps.push(step(
@@ -274,7 +274,7 @@ pub fn apply_plan(
                             tmux_socket.as_deref(),
                             &launches,
                         )
-                        .map(|_| ()),
+                        .and_then(|made| moved_from.iter().try_for_each(|was| terminal.mark_moved(&made, was))),
                 ))
             }
             Action::AddTabs { workspace_ref, workspace_name, tabs, .. } => {

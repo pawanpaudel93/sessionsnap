@@ -68,6 +68,16 @@ pub enum At {
     NoFolder,
 }
 
+impl At {
+    /// A server may be started here, or be asked for more: not one that isn't to be connected to.
+    pub fn startable(self) -> Result<(), String> {
+        match self {
+            At::Unread(why) => Err(why.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// What is at `socket`, or why it is not used: only a plain absolute path to this user's own socket
 /// (or to nothing yet), below folders no one else can replace.
 pub fn check(socket: &str) -> Result<At, String> {
@@ -101,17 +111,22 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) => {
             usable(m.file_type().is_socket(), m.uid(), me).map_err(|e| format!("{resolved} {e}"))?;
-            Ok(answers(path))
+            match answers(path, outside_containers) {
+                At::Socket => free_lock(&resolved).map(|()| At::Socket),
+                at => Ok(at),
+            }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => can_write(folder).map(|()| At::Nothing),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            can_write(folder).and_then(|()| free_lock(&resolved)).map(|()| At::Nothing)
+        }
         Err(e) => Err(format!("can't look at the tmux socket {resolved}: {e}")),
     }
 }
 
 /// Who answers at `socket`. Connecting gives a server nothing until something is sent, and the
 /// kernel says which process it is.
-fn answers(socket: &Path) -> At {
-    let here = |server: UnixStream| peer(&server).is_none_or(|pid| pid != 0 && outside_containers(pid));
+fn answers(socket: &Path, is_here: impl Fn(u32) -> bool) -> At {
+    let here = |server: UnixStream| peer(&server).is_none_or(|pid| pid != 0 && is_here(pid));
     told(connect(socket).map(|answer| answer.map(here).map_err(|e| e.kind())))
 }
 
@@ -286,14 +301,22 @@ pub fn prepare(socket: &str) -> Result<(), String> {
             .map_err(|e| format!("could not make {}: {e}", folder.display()))?;
         at = check(socket)?;
     }
-    if let At::Unread(why) = at {
-        return Err(why.into());
-    }
+    at.startable()?;
     if at == At::Nothing {
         std::os::unix::net::UnixListener::bind(&path)
             .map_err(|e| format!("could not make the tmux socket {}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// A client that starts a server makes `<socket>.lock`, empty, and deletes it after: a file of that
+/// name which isn't tmux's (`Cargo.lock` beside a socket `Cargo`) would be lost.
+fn free_lock(socket: &str) -> Result<(), String> {
+    let lock = format!("{socket}.lock");
+    match std::fs::symlink_metadata(&lock) {
+        Ok(m) if !m.is_file() || m.len() > 0 => Err(format!("starting tmux there would delete {lock}")),
+        _ => Ok(()),
+    }
 }
 
 /// Nobody but this user and root can replace `folder` (resolved) or anything above it.
@@ -408,6 +431,10 @@ mod tests {
         assert_eq!(check(text(&own)), Ok(At::NoFolder));
         prepare(text(&own)).unwrap();
         assert_eq!(std::fs::metadata(own.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+        // Not where anyone could make it first.
+        std::fs::remove_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check(text(&own)).unwrap_err().contains("another user can change"));
     }
 
     #[test]
@@ -447,7 +474,34 @@ mod tests {
             at = check(text(&socket));
         }
         assert_eq!(at, Ok(At::Socket));
-        assert_eq!(answers(&dir.join("none")), At::Socket);
+        assert_eq!(answers(&dir.join("none"), |_| true), At::Socket);
+    }
+
+    #[test]
+    fn a_file_tmux_would_delete_as_its_lock_keeps_a_server_from_starting() {
+        let (_dir, dir) = folder();
+        let (socket, lock) = (dir.join("Cargo"), dir.join("Cargo.lock"));
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(check(text(&socket)), Ok(At::Nothing), "tmux's own is empty");
+        std::fs::write(&lock, "[[package]]").unwrap();
+        for refused in [check(text(&socket)).map(|_| ()), prepare(text(&socket))] {
+            assert!(refused.unwrap_err().contains("would delete"));
+        }
+        let server = UnixListener::bind(&socket).unwrap();
+        assert_eq!(check(text(&socket)), Ok(At::Server), "one that runs is only asked");
+        drop(server);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_server_that_is_not_here_is_not_started_or_connected_to() {
+        let (_dir, dir) = folder();
+        let socket = dir.join("s");
+        let _server = UnixListener::bind(&socket).unwrap();
+        assert_eq!(answers(&socket, |pid| pid == std::process::id()), At::Server);
+        let at = answers(&socket, |_| false);
+        assert_eq!(at, At::Unread(IN_CONTAINER));
+        assert!(at.startable().is_err() && At::Socket.startable().is_ok() && At::Nothing.startable().is_ok());
     }
 
     #[test]

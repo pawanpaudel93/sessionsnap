@@ -339,6 +339,233 @@ fn a_session_whose_server_is_lost_never_joins_a_namesake() {
     assert_eq!(on_servers(&env)[1].1.as_deref(), Some(DEFAULT));
 }
 
+/// Opened on the default server because its own socket's folder is gone, it is still the session the
+/// snapshot has: later saves keep what was edited, and later restores don't open another.
+#[test]
+fn a_session_that_moved_to_the_default_server_stays_the_same_one() {
+    let env = setup();
+    open_sessions(&env, &[("$1@17.60", "job", "/tmp/gone/s", Some(A)), ("$0@18", "main", DEFAULT, None)]);
+    env.run(&["save", "work"]).unwrap();
+    env.run(&["ws", "work", "job", "--color", "#ff0000"]).unwrap();
+    // `job` is another session on the default server, so the moved one gets a number there.
+    open_sessions(&env, &[("$0@18", "main", DEFAULT, None), ("$1@18", "job", DEFAULT, None)]);
+    let plan = env.run(&["restore", "work", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["movedFrom"], "job $1@17.60", "{plan}");
+    env.run(&["restore", "work", "--yes"]).unwrap();
+    assert_eq!(on_servers(&env).len(), 3);
+    {
+        // Its agent ended, and it is `job-2` to tmux.
+        let mut state = env.fake.state.borrow_mut();
+        state.workspaces[2].name = "job-2".into();
+        state.workspaces[2].tabs[0].agent = None;
+    }
+    let again = env.run(&["restore", "work", "--plan"]).unwrap().json;
+    assert_eq!(again["plan"]["actions"][0]["action"], "add-tabs", "into the one it opened: {again}");
+    env.run(&["save", "work", "-w", "job-2"]).unwrap();
+    assert_eq!(names(&env, "work"), ["job", "main"], "one `job`");
+    let shown = env.run(&["show", "work", "--json"]).unwrap().json;
+    let job = &shown["version"]["workspaces"][0];
+    assert_eq!((job["color"].as_str(), job["tmuxSocket"].as_str()), (Some("#ff0000"), Some(DEFAULT)), "{job}");
+    assert_eq!(job["tmuxName"], "job-2");
+    env.run(&["save", "work"]).unwrap();
+    let shown = env.run(&["show", "work", "--json"]).unwrap().json;
+    let color = |name: &str| {
+        let all = shown["version"]["workspaces"].as_array().unwrap();
+        all.iter().find(|w| w["name"] == name).unwrap_or_else(|| panic!("{shown}"))["color"].clone()
+    };
+    assert_eq!((color("job"), color("job (2)")), ("#ff0000".into(), serde_json::Value::Null));
+}
+
+/// What says that a session is the moved one: its name in the snapshot too, not once it is open on
+/// its own server again, and only for what is being saved.
+#[test]
+fn a_moved_session_is_not_taken_for_another() {
+    let env = setup();
+    let gone = "/tmp/gone/s";
+    let shown = |snapshot: &str| -> Vec<(String, serde_json::Value, String)> {
+        let v = env.run(&["show", snapshot, "--json"]).unwrap().json;
+        let of = |w: &serde_json::Value| {
+            (w["name"].as_str().unwrap().into(), w["color"].clone(), w["tmuxSocket"].as_str().unwrap().into())
+        };
+        v["version"]["workspaces"].as_array().unwrap().iter().map(of).collect()
+    };
+    // Two copies of one session: each is its own.
+    open_sessions(&env, &[("$1@17.60", "job", gone, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["save", "q"]).unwrap();
+    env.run(&["ws", "n", "job", "--rename", "jobB", "--color", "red"]).unwrap();
+    env.run(&["ws", "n", "--from", "n@1:job"]).unwrap();
+    let main = ("$0@18", "main", DEFAULT, None);
+    open_sessions(&env, &[main]);
+    env.run(&["restore", "n", "--yes"]).unwrap();
+    assert_eq!(on_servers(&env).len(), 3);
+    let both = env.fake.state.borrow().workspaces.clone();
+    env.fake.state.borrow_mut().workspaces.retain(|w| w.name != "jobB");
+    let plan = env.run(&["restore", "n", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["name"], "jobB", "closed: {plan}");
+    env.fake.state.borrow_mut().workspaces = both;
+    // Saving another session alone leaves it as it was.
+    env.run(&["save", "q", "-w", "main"]).unwrap();
+    assert_eq!(shown("q")[0], ("job".into(), serde_json::Value::Null, gone.into()));
+    env.run(&["save", "n"]).unwrap();
+    let colors: Vec<_> = shown("n").into_iter().map(|(name, color, _)| (name, color)).collect();
+    assert!(colors.contains(&("jobB".into(), "red".into())), "{colors:?}");
+    assert!(colors.contains(&("job".into(), serde_json::Value::Null)), "{colors:?}");
+    // Its own server is back with it: that one is `job`.
+    env.run(&["ws", "q", "job", "--color", "blue"]).unwrap();
+    let mut back = sessionsnap::testing::open_ws("$0@30.70", "job", "/w/a", &[("t", "/w/a", None)]);
+    back.tmux_socket = Some(gone.into());
+    {
+        let mut state = env.fake.state.borrow_mut();
+        state.workspaces.retain(|w| w.name != "jobB");
+        state.workspaces[1].name = "job (2)".into();
+        state.workspaces[1].tmux_name = Some("job".into());
+        state.workspaces.push(back);
+    }
+    env.run(&["save", "q"]).unwrap();
+    assert!(shown("q").contains(&("job".into(), "blue".into(), gone.into())), "{:?}", shown("q"));
+}
+
+#[test]
+fn a_moved_session_renamed_by_hand_is_saved_by_its_new_name() {
+    let env = setup();
+    open_sessions(&env, &[("$1@17.60", "job", "/tmp/gone/s", None)]);
+    env.run(&["save", "n"]).unwrap();
+    open_sessions(&env, &[("$0@18", "main", DEFAULT, None)]);
+    env.run(&["restore", "n", "--yes"]).unwrap();
+    env.fake.state.borrow_mut().workspaces[1].name = "work".into();
+    env.run(&["save", "n", "-w", "work"]).unwrap();
+    assert_eq!(names(&env, "n"), ["work"]);
+}
+
+/// `job`, moved to the default server and called `called` there now.
+fn moved_job(env: &common::Env, called: &str) {
+    open_sessions(env, &[("$1@17.60", "job", "/tmp/gone/s", None), ("$0@17", "work", DEFAULT, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["ws", "n", "job", "--color", "red"]).unwrap();
+    open_sessions(env, &[("$0@17", "work", DEFAULT, None)]);
+    env.run(&["restore", "n", "--yes"]).unwrap();
+    env.fake.state.borrow_mut().workspaces[1].name = called.into();
+}
+
+#[test]
+fn a_moved_session_gets_no_name_that_another_has() {
+    let env = setup();
+    moved_job(&env, "job2");
+    env.run(&["save", "n", "-w", "job2"]).unwrap();
+    assert_eq!(names(&env, "n"), ["job2", "work"], "only `job-2` is a number");
+    let env = setup();
+    moved_job(&env, "Work");
+    env.run(&["save", "n", "-w", "Work"]).unwrap_or_else(|e| panic!("{e:#}"));
+    let of = names(&env, "n");
+    assert!(of.contains(&"work".to_string()) && of.len() == 2, "{of:?}");
+}
+
+#[test]
+fn a_moved_session_is_in_the_snapshot_already() {
+    let env = setup();
+    moved_job(&env, "job");
+    let e = env.run(&["ws", "n", "--add-live", "job"]).unwrap_err();
+    assert_eq!(sessionsnap::error::exit_of(&e), Exit::Refused);
+    assert_eq!(names(&env, "n"), ["job", "work"]);
+}
+
+/// The moved session's own server runs again, but can't be read: what was saved from it stays.
+#[test]
+fn a_moved_session_does_not_replace_one_on_a_server_that_cannot_be_read() {
+    let env = setup();
+    moved_job(&env, "job");
+    env.fake.state.borrow_mut().servers.unreadable = vec!["/tmp/gone/s".into()];
+    env.run(&["save", "n"]).unwrap();
+    let v = env.run(&["show", "n", "--json"]).unwrap().json;
+    let job = v["version"]["workspaces"].as_array().unwrap().iter().find(|w| w["name"] == "job").unwrap().clone();
+    assert_eq!((job["tmuxSocket"].as_str(), job["color"].as_str()), (Some("/tmp/gone/s"), Some("red")));
+}
+
+/// `Main` and `main` are two sessions to tmux, also once one of them is closed.
+#[test]
+fn sessions_that_differ_in_letter_case_stay_two() {
+    let colors = |env: &common::Env| -> Vec<(String, Option<String>)> {
+        let v = env.run(&["show", "n", "--json"]).unwrap().json;
+        let of = |w: &serde_json::Value| (w["name"].as_str().unwrap().into(), w["color"].as_str().map(String::from));
+        v["version"]["workspaces"].as_array().unwrap().iter().map(of).collect()
+    };
+    let saved = |name: &str, color: Option<&str>| (name.to_string(), color.map(String::from));
+    // Both saved; tmux restarted, and only the second is open.
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "Main", DEFAULT, None), ("$1@17", "main (2)", DEFAULT, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["ws", "n", "Main", "--color", "red"]).unwrap();
+    open_sessions(&env, &[("$0@30", "main", DEFAULT, None)]);
+    env.fake.state.borrow_mut().workspaces[0].git_branch = Some("fix".into());
+    env.run(&["save", "n", "-w", "main"]).unwrap();
+    assert_eq!(colors(&env), [saved("Main", Some("red")), saved("main (2)", None)]);
+    let plan = env.run(&["restore", "n", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["action"], "create-workspace", "{plan}");
+    // A third spelling: the open one is one of the two saved, not both.
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "MAIN", DEFAULT, None), ("$1@17", "Main (2)", DEFAULT, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["ws", "n", "Main (2)", "--color", "red"]).unwrap();
+    open_sessions(&env, &[("$0@30", "main", DEFAULT, None)]);
+    env.run(&["save", "n", "-w", "main"]).unwrap();
+    assert_eq!(colors(&env), [saved("main", None), saved("Main (2)", Some("red"))]);
+    let plan = env.run(&["restore", "n", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["action"], "create-workspace", "{plan}");
+    // Closed, and another opened on the same server.
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "Main", DEFAULT, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["ws", "n", "Main", "--color", "red"]).unwrap();
+    open_sessions(&env, &[("$1@17", "main", DEFAULT, None)]);
+    env.run(&["save", "n", "-w", "main"]).unwrap();
+    assert_eq!(colors(&env), [saved("Main", Some("red")), saved("main (2)", None)]);
+}
+
+/// Renamed from `Alpha` to `ALPHA`: one workspace, by its new name, whichever way it is saved.
+#[test]
+fn a_rename_in_letter_case_only_is_saved() {
+    let env = setup();
+    env.run(&["save", "cmux"]).unwrap();
+    env.fake.state.borrow_mut().workspaces[0].name = "ALPHA".into();
+    env.run(&["save", "cmux", "-w", "ALPHA"]).unwrap();
+    assert_eq!(names(&env, "cmux")[0], "ALPHA");
+    for args in [&["save", "tm", "-w", "ALPHA"][..], &["save", "tm"]] {
+        open_sessions(&env, &[("$0@17", "Alpha", DEFAULT, None)]);
+        env.run(&["save", "tm"]).unwrap();
+        assert_eq!(names(&env, "tm"), ["Alpha"]);
+        // With the ID it had, or another since a restore.
+        for id in ["$0@17", "$3@21"] {
+            open_sessions(&env, &[(id, "ALPHA", DEFAULT, None)]);
+            env.run(args).unwrap();
+            assert_eq!(names(&env, "tm"), ["ALPHA"], "{args:?}");
+            env.run(&["ws", "tm", "ALPHA", "--rename", "Alpha"]).unwrap();
+        }
+    }
+}
+
+/// 0.2.1 leaves out what it doesn't know when it edits a version: the server, and the session's own
+/// name. The ID still names one session of one server.
+#[test]
+fn a_version_edited_by_an_older_sessionsnap_finds_its_session() {
+    let env = setup();
+    let both = [("$0@17", "main", DEFAULT, None), ("$0@17.60", "main (2)", PIPE, None)];
+    open_sessions(&env, &both);
+    env.run(&["save", "work"]).unwrap();
+    for f in std::fs::read_dir(env.dir.path().join("store/snapshots/work")).unwrap() {
+        let path = f.unwrap().path();
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()) else {
+            continue;
+        };
+        for w in v["workspaces"].as_array_mut().into_iter().flatten() {
+            w.as_object_mut().unwrap().retain(|k, _| k != "tmuxSocket" && k != "tmuxName");
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+    let o = env.run(&["restore", "work", "--plan"]).unwrap();
+    assert_eq!(o.exit, Exit::NothingToDo, "{}", o.text);
+}
+
 /// A version 0.2.1 saved, on the server plain `tmux` used: no socket, and an ID without the server's
 /// process.
 #[test]
@@ -364,6 +591,9 @@ fn a_version_without_sockets_works_as_it_did() {
     // Saved inside another server: found there by its ID, from anywhere.
     open_sessions(&env, &[("$0@17.60", "main", PIPE, None), ("$1@17.60", "job", PIPE, None)]);
     assert_eq!(plan(&env).json["plan"]["actions"][0]["workspaceName"], "job", "{}", plan(&env).text);
+    // Another session of a server started in the same second has its number, but not its name.
+    open_sessions(&env, &[("$0@17.60", "other", PIPE, None)]);
+    assert_eq!(plan(&env).json["plan"]["actions"][0]["name"], "main");
     // A namesake on another server is not it.
     open_sessions(&env, &[("$5@99.60", "main", PIPE, None)]);
     env.run(&["restore", "work", "--yes"]).unwrap();
@@ -385,7 +615,7 @@ fn a_scheduled_save_waits_for_the_default_server() {
     // It runs but can't be read: saved, with its sessions as they were.
     env.fake.state.borrow_mut().servers.unreadable = vec![DEFAULT.into()];
     env.fake.state.borrow_mut().workspaces[0].git_branch = Some("fix".into());
-    env.run(&["schedule", "run", "work"]).unwrap();
+    assert_eq!(env.run(&["schedule", "run", "work"]).unwrap().exit, Exit::Ok);
     assert_eq!(names(&env, "work"), ["main", "job"]);
     env.fake.state.borrow_mut().servers.unreadable.clear();
     // An empty default server is up: its sessions were closed.

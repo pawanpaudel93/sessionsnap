@@ -194,6 +194,7 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
                 .ok_or_else(|| failure(Exit::TerminalUnreachable, "adding an open workspace needs cmux's state"))?;
             let (mut captured, mut notes) =
                 capture::capture(open, ctx.agents, std::slice::from_ref(w)).map_err(|e| open.unread_too(e))?;
+            capture::follow(ws, open, &captured);
             let mut new = captured.remove(0);
             notes.extend(open.not_read());
             // tmux: a session is told by its server too, and numbered beside a namesake.

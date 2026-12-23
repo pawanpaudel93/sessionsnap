@@ -39,6 +39,10 @@ pub enum Action {
         /// tmux: the session's name, when not `name` (`Workspace::tmux_name`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tmux_name: Option<String>,
+        /// tmux: what marks the session as this workspace (`Workspace::mark`), when it opens on the
+        /// default server because its own can't be used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_from: Option<String>,
         tabs: Vec<Tab>,
         /// tmux: its split windows, when every saved tab is opened (`Workspace::windows`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -346,6 +350,7 @@ pub fn build_actions_picked(
                     cwd: ws.cwd.clone(),
                     tmux_socket: ws.tmux_socket.clone(),
                     tmux_name: ws.tmux_name.clone(),
+                    moved_from: ws.mark().filter(|_| placement.moved.contains(&wi)),
                     tabs: pending.into_iter().map(|(t, _)| t).collect(),
                     windows: windows.to_vec(),
                 })
@@ -360,9 +365,9 @@ fn clean_cwd(tab: &Tab, ws: &Workspace) -> String {
     [tab.cwd(), ws.cwd.as_str()].into_iter().find(|c| !has_control(c)).unwrap_or("").to_string()
 }
 
-/// The open workspace a saved one corresponds to: same terminal ID, else the one holding most of
-/// its agent sessions, else the same name on the same tmux server. Only live workspaces (with a ref)
-/// count. One `moved` to the default server has no name there yet: a namesake is another session, so
+/// The open workspace a saved one corresponds to: same terminal ID, else the one an earlier restore
+/// opened for it on the default server, else the one holding most of its agent sessions, else the
+/// same name on the same tmux server. Only live workspaces (with a ref) count. One `moved` to the default server has no name there yet: a namesake is another session, so
 /// its agents are never added to it (its shells alone are not opened twice).
 fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Option<&'a OpenWorkspace> {
     let live: Vec<&OpenWorkspace> = open.workspaces.iter().filter(|w| w.reference.is_some()).collect();
@@ -372,10 +377,12 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Opti
     let by_id = live.iter().copied().find(|w| {
         // Two servers started in one second number their sessions alike: on another, by name too.
         let here = w.tmux_socket.as_ref() == server;
-        ws.is_same_id(Some(&w.id)) && (here || name(w) == ws.session_name())
+        // An ID with the server's process is one server's: 0.2.1 drops the rest when it edits a version.
+        let exact = ws.cmux_workspace_id.as_ref() == Some(&w.id) && w.id.contains('.');
+        ws.is_same_id(Some(&w.id)) && (here || exact || name(w) == ws.session_name())
     });
-    if by_id.is_some() {
-        return by_id;
+    if let Some(w) = by_id.or_else(|| open.moved(ws).filter(|w| w.reference.is_some())) {
+        return Some(w);
     }
     let sessions: HashSet<SessionRef> = ws.tabs.iter().filter_map(Tab::session).collect();
     let best = live
@@ -476,6 +483,7 @@ mod tests {
                 Action::CreateWorkspace {
                     tmux_socket: None,
                     tmux_name: None,
+                    moved_from: None,
                     windows: vec![],
                     name: "Gamma".into(),
                     cwd: "/w/c".into(),
@@ -484,6 +492,7 @@ mod tests {
                 Action::CreateWorkspace {
                     tmux_socket: None,
                     tmux_name: None,
+                    moved_from: None,
                     windows: vec![],
                     name: "Delta".into(),
                     cwd: "/w/d".into(),
@@ -573,6 +582,7 @@ mod tests {
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
                 tmux_name: None,
+                moved_from: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -622,6 +632,7 @@ mod tests {
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
                 tmux_name: None,
+                moved_from: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -671,6 +682,7 @@ mod tests {
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
                 tmux_name: None,
+                moved_from: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),
@@ -737,6 +749,7 @@ mod tests {
             vec![Action::CreateWorkspace {
                 tmux_socket: None,
                 tmux_name: None,
+                moved_from: None,
                 windows: vec![],
                 name: "Gamma".into(),
                 cwd: "/w/c".into(),

@@ -187,9 +187,19 @@ fn absolute(socket: &str, folder: impl FnOnce() -> Option<PathBuf>) -> Option<St
 /// The sockets with a path that `pids` listen on, from `/proc`.
 #[cfg(target_os = "linux")]
 fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Found> {
+    Ok(listening_as(pids, open_files, status))
+}
+
+/// `listening`, with what processes have open and what they are from `files` and `status`.
+#[cfg(target_os = "linux")]
+fn listening_as(
+    pids: &[u32],
+    files: impl Fn(u32) -> std::io::Result<Vec<PathBuf>>,
+    status: impl Fn(u32) -> Option<Status>,
+) -> Found {
     let (mut servers, mut hidden) = (vec![], vec![]);
     for &pid in pids {
-        let fds = match open_files(pid) {
+        let fds = match files(pid) {
             Ok(fds) => fds,
             // A server (a client's name is `tmux: client`) that isn't in a container.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -216,7 +226,7 @@ fn listening<R: Runner>(_runner: &R, pids: &[u32]) -> Result<Found> {
                 .filter(|s| same_files(pid) || same_file(s)),
         );
     }
-    Ok(Found { servers, hidden })
+    Found { servers, hidden }
 }
 
 /// What `pid` has open; an error when that can't be read.
@@ -594,11 +604,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_server_whose_open_files_cannot_be_read_is_told() {
+        let me = std::process::id();
+        let denied = |_| Err(std::io::ErrorKind::PermissionDenied.into());
+        let gone = |_| Err(std::io::ErrorKind::NotFound.into());
+        let called = |name: &'static str| move |pid| status(pid).map(|s| Status { name: name.into(), ..s });
+        assert_eq!(listening_as(&[me], denied, called("tmux: server")).hidden, [me]);
+        assert!(listening_as(&[me], denied, called("tmux: client")).hidden.is_empty());
+        assert!(listening_as(&[me], gone, called("tmux: server")).hidden.is_empty(), "it ended");
+    }
+
+    #[test]
     fn a_servers_command_line_names_its_socket() {
         let is = |path: &str, args: &str| {
             is_named(path, &args.split_whitespace().map(String::from).collect::<Vec<_>>(), 501)
         };
-        for args in ["tmux -S /p/s new -d", "tmux -S/p/s", "tmux -2uS /p/s -L x", "tmux -f /c -L y -S /p/s"] {
+        for args in [
+            "tmux -S /p/s new -d",
+            "tmux -S/p/s",
+            "tmux -2uS /p/s -L x",
+            "tmux -f /c -L y -S /p/s",
+            "tmux -T RGB -S /p/s",
+        ] {
             assert!(is("/p/s", args) && !is("/p/x", args) && !is("/tmp/tmux-501/default", args), "{args}");
         }
         for args in ["tmux", "tmux new -s a -L b", "tmux -f -Lx new", "tmux -c -S new", "-tmux"] {

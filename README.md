@@ -160,8 +160,8 @@ sessionsnap export work -o work.json  # a version as one file
 sessionsnap import work.json --map /Users/me=/home/me   # save it there, its folders moved
 ```
 
-`export` writes only the snapshot: folders, titles, commands and agent session IDs, never an
-agent's history of a session. Resuming an agent tab on the other machine needs that session there
+`export` writes only the snapshot: folders, titles, commands, agent session IDs and the path of each tmux
+session's server socket, never an agent's history of a session. Resuming an agent tab on the other machine needs that session there
 too. A tmux session's server is left out of an import: its sessions
 open on the server plain `tmux` uses there. An import is checked like any version file when restored, and
 `restore --plan` shows the command each terminal tab will run: read it before restoring a file
@@ -174,7 +174,8 @@ An automatic snapshot is saved every interval (by launchd on macOS, a systemd us
 in (cmux or tmux), even when sessionsnap isn't running. A run with no changes writes nothing, so its
 history holds one version per change. Runs are skipped while that terminal is not running or shows
 no workspaces, or while tmux's default server is down and only others run (after a reboot, say), when
-the snapshot has sessions of the default one. A run from another terminal (`schedule run` by hand
+the snapshot has sessions of the default one. After a reboot, a run that starts before you restore saves
+what is open then: if that is not everything, restore the version before it (`restore <name>@<v>`). A run from another terminal (`schedule run` by hand
 inside the other one) is skipped too. cmux, in its default socket mode, only answers programs started inside it, so a
 scheduled run (started by launchd) saves from the state cmux writes every few seconds, and says so.
 `list` shows automatic snapshots under their own heading, and only their schedule saves to them: copy a version
@@ -239,8 +240,13 @@ Every tmux server you run is read, not only the default one: `tmux -S <path>`, `
 sockets from the running tmux processes (`/proc` on Linux, `lsof` on macOS). A session on one of
 them is saved with its socket and restored on that server, which is started again if needed. When
 that socket can't be used, the plan says why and the session opens on the default server: its folder
-is gone, or another user owns or could replace it (a tmux client gives the server it connects to its
-whole environment, so sessionsnap never connects to one that isn't yours). A server that runs but
+is gone or can't be written, its path is too long, a file that starting tmux would delete
+(`<socket>.lock`, when it isn't empty as tmux's own is) is beside it, or another user owns or could replace it (a tmux client gives the server
+it connects to its whole environment, so sessionsnap never connects to one that isn't yours). Such a
+session is marked with the session option `@sessionsnap_was`, so later saves and restores know it;
+renamed in the snapshot before the next save, it counts as another. tmux tells `Main` and `main` apart, and
+so does sessionsnap: a session closed, restored on the same running server and then renamed in letter case
+only counts as another too. A server that runs but
 can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
 again: it may still be open there. So does what was saved from other servers when they can't be
 looked for. On Linux, a server in a container (or sandbox) that shares its socket with this machine is not read
@@ -261,7 +267,7 @@ for Claude Code, Codex and Pi, the one session in that folder changed since the 
 others stopped before it began (`/clear` starts a new session). Nothing is guessed: when several
 sessions there changed at the same time (one may be another terminal's), or several panes run the
 same agent in one folder with no ID in their command, those panes are saved as plain tabs, and
-`save` says so; it also warns when a pane's command names a session but a newer one started in its
+`save` says so (panes on a tmux server that can't be read are not counted); it also warns when a pane's command names a session but a newer one started in its
 folder since. Each version records the terminal it came from, and an automatic
 snapshot keeps saving from the terminal it was added in. The palette is cmux's; the web UI works
 with both (see [Web UI](#web-ui)).

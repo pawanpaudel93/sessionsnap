@@ -159,6 +159,9 @@ impl Terminal for Detected {
     ) -> anyhow::Result<String> {
         self.get().create_workspace(name, cwd, tmux_socket, tabs)
     }
+    fn mark_moved(&self, workspace_ref: &str, was: &str) -> anyhow::Result<()> {
+        self.get().mark_moved(workspace_ref, was)
+    }
     fn add_tab(&self, workspace_ref: &str, tab: &crate::ports::LaunchTab) -> anyhow::Result<()> {
         self.get().add_tab(workspace_ref, tab)
     }

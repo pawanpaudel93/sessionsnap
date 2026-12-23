@@ -137,6 +137,7 @@ pub fn join(tree: Vec<TreeWorkspace>, file: &[FileWorkspace]) -> (Vec<OpenWorksp
                 pinned: fw.is_some_and(|f| f.pinned),
                 tmux_socket: None,
                 tmux_name: None,
+                was: None,
                 tabs,
             }
         })
@@ -162,6 +163,7 @@ pub fn from_file(file: &[FileWorkspace]) -> Vec<OpenWorkspace> {
             pinned: f.pinned,
             tmux_socket: None,
             tmux_name: None,
+            was: None,
             tabs: f
                 .panels
                 .iter()

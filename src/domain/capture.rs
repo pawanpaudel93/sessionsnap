@@ -133,7 +133,62 @@ pub fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) ->
     let session = captured.session_name();
     find(&|s| s.name == captured.name && (s.tmux_socket.is_none() || s.session_name() == session))
         .or_else(|| find(&|s| s.session_name() == session))
-        .or_else(|| find(&|s| s.tmux_socket.is_none() && s.session_name().eq_ignore_ascii_case(session)))
+        .or_else(|| {
+            // Renamed in letter case only: tmux tells it by its ID.
+            let id = captured.cmux_workspace_id.as_deref();
+            find(&|s| (s.tmux_socket.is_none() || s.is_same_id(id)) && s.session_name().eq_ignore_ascii_case(session))
+        })
+}
+
+/// Before `captured` is saved over `saved`: points those of `saved` that it has under another server,
+/// name or ID at what they are now, so that the two are taken for one. The rest stay as they are.
+pub fn follow(saved: &mut [Workspace], open: &OpenState, captured: &[Workspace]) {
+    let is_captured = |w: &OpenWorkspace| captured.iter().any(|c| c.cmux_workspace_id.as_ref() == Some(&w.id));
+    for i in 0..saved.len() {
+        let s = &saved[i];
+        // Its own server runs, and can't be read: it is still open there.
+        if open.servers.may_hold(s).is_some() {
+            continue;
+        }
+        if let Some(now) = open.moved(s).filter(|w| is_captured(w)) {
+            let session = now.tmux_name.as_ref().unwrap_or(&now.name).clone();
+            // It was opened as `job`, or `job-2`: any other name was given to it since.
+            let number = |n: &str| n.strip_prefix('-').is_some_and(|n| n.parse::<u32>().is_ok());
+            let renamed = !session.strip_prefix(s.name.as_str()).is_some_and(|n| n.is_empty() || number(n));
+            let taken = saved.iter().enumerate().any(|(j, o)| j != i && o.name.eq_ignore_ascii_case(&session));
+            let s = &mut saved[i];
+            if renamed && !taken {
+                s.name = session.clone();
+            }
+            s.tmux_socket = now.tmux_socket.clone();
+            s.tmux_name = Some(session).filter(|n| *n != s.name);
+            s.cmux_workspace_id = Some(now.id.clone());
+        } else if s.tmux_socket.is_some() {
+            // Renamed in letter case only, since a restore on a new server gave it another ID. On one
+            // server another ID is another session, as tmux tells `Main` and `main` apart.
+            let name = |w: &OpenWorkspace| w.tmux_name.as_ref().unwrap_or(&w.name).clone();
+            let run = |id: &str| id.split_once('@').map(|(_, run)| run.to_string());
+            let same_run = |w: &OpenWorkspace| s.cmux_workspace_id.as_deref().and_then(run) == run(&w.id);
+            let is_saved = |w: &OpenWorkspace| {
+                let is = |o: &Workspace| o.is_same_id(Some(&w.id)) || o.session_name() == name(w);
+                saved.iter().any(|o| o.tmux_socket == w.tmux_socket && is(o))
+            };
+            let there = || open.workspaces.iter().filter(|w| w.tmux_socket == s.tmux_socket);
+            if there().any(|w| name(w) == s.session_name() || s.is_same_id(Some(&w.id))) {
+                continue;
+            }
+            let now = there().find(|w| name(w).eq_ignore_ascii_case(s.session_name()));
+            if let Some(id) = now.filter(|w| is_captured(w) && !same_run(w) && !is_saved(w)).map(|w| w.id.clone()) {
+                saved[i].cmux_workspace_id = Some(id);
+            }
+        }
+    }
+}
+
+/// The name `ws` gets in the snapshot where it was `saved`: its own, unless it was numbered there.
+fn name_in(saved: &Workspace, ws: &Workspace) -> String {
+    let session = ws.session_name();
+    if saved.name.eq_ignore_ascii_case(session) { session.to_string() } else { saved.name.clone() }
 }
 
 /// Replaces the workspaces of `base` that `captured` are (`same`), keeping their
@@ -144,7 +199,8 @@ pub fn merge(base: &[Workspace], captured: Vec<Workspace>, current: Option<&str>
         match same(&out, &ws, current) {
             Some(i) => {
                 ws.color = out[i].color.take().or(ws.color);
-                name_as(&mut ws, out[i].name.clone());
+                let name = name_in(&out[i], &ws);
+                name_as(&mut ws, name);
                 out[i] = ws;
             }
             None => {
@@ -174,7 +230,7 @@ fn keep_names(previous: &[Workspace], captured: &mut [Workspace], current: Optio
     let mut used: Vec<String> = vec![];
     let mut kept = vec![false; captured.len()];
     for (ws, kept) in captured.iter_mut().zip(&mut kept) {
-        let had = same(previous, ws, current).map(|i| previous[i].name.clone());
+        let had = same(previous, ws, current).map(|i| name_in(&previous[i], ws));
         if let Some(name) = had.filter(|n| !used.iter().any(|u| u.eq_ignore_ascii_case(n))) {
             used.push(name.clone());
             name_as(ws, name);
@@ -201,13 +257,13 @@ pub fn keep_unread(
     let (replaced, kept): (Vec<_>, Vec<_>) = unread.partition(|(_, p)| again(p));
     let replaced: Vec<String> = replaced.iter().map(|(_, p)| p.name.clone()).collect();
     let names: Vec<String> = kept.iter().map(|(_, p)| p.name.clone()).collect();
-    // A new session may have taken a kept one's name.
-    let mut used = names.clone();
-    for w in &mut workspaces {
-        let name = unique_name(&w.name, &mut used);
-        if name != w.name {
-            name_as(w, name);
-        }
+    // A new session may have taken a kept one's name: it is numbered around all the others.
+    let is_kept = |name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let others = workspaces.iter().map(|w| w.name.clone()).filter(|n| !is_kept(n));
+    let mut used: Vec<String> = names.iter().cloned().chain(others).collect();
+    for w in workspaces.iter_mut().filter(|w| is_kept(&w.name)) {
+        let name = unique_name(w.session_name(), &mut used);
+        name_as(w, name);
     }
     for (i, p) in kept {
         workspaces.insert(i.min(workspaces.len()), p.clone());
@@ -303,6 +359,13 @@ mod tests {
         let had = [on("main", None, "/a/s", "$0@1")];
         let merged = merge(&had, vec![on("main", None, "/b/s", "$0@2")], Some("/d"));
         assert_eq!(called(&merged), [("main".into(), None), ("main (2)".into(), Some("main".into()))]);
+        // Another server's `main (2)` is kept, so a third one is `main (3)`.
+        let had = [on("main", None, "/d", "$0@1"), on("main (2)", Some("main"), "/a/s", "$0@2.7")];
+        let now = vec![on("main", None, "/d", "$0@1"), on("main (2)", Some("main"), "/b/s", "$0@3.8")];
+        let servers = Servers { current: Some("/d".into()), unreadable: vec!["/a/s".into()], ..Default::default() };
+        let all = keep_unread(&had, carry_over(&had, now, Some("/d")), &servers).0;
+        let main = || Some("main".to_string());
+        assert_eq!(called(&all), [("main".into(), None), ("main (2)".into(), main()), ("main (3)".into(), main())]);
         // Two sessions that were one: only the first keeps the name.
         let now = vec![on("job", None, "/a/s", "$0@1"), on("Job", None, "/a/s", "$1@1")];
         let old = Workspace { tmux_socket: None, ..on("job", None, "/a/s", "$0@1") };

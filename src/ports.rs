@@ -11,7 +11,6 @@ use crate::domain::flags::FlagCheck;
 use crate::domain::model::{SessionRef, Version};
 use crate::domain::schedule::Schedule;
 use crate::domain::terminal::TerminalKind;
-use crate::error::{exit_of, failure};
 use anyhow::Result;
 
 /// What is open in the terminal.
@@ -103,6 +102,9 @@ pub struct OpenWorkspace {
     pub tmux_socket: Option<String>,
     /// tmux: the session's name, when `name` was numbered (`Workspace::tmux_name`).
     pub tmux_name: Option<String>,
+    /// tmux: the mark of the saved workspace it was opened for on another server than its own
+    /// (`Terminal::mark_moved`).
+    pub was: Option<String>,
     pub tabs: Vec<OpenTab>,
     /// tmux: its windows, in order, each with how many of `tabs` it holds and its layout. Empty
     /// for cmux.
@@ -155,14 +157,6 @@ impl OpenState {
         tabs.chain(self.servers.sessions.iter().cloned()).collect()
     }
 
-    /// `e` about a workspace that isn't open, with what could not be read: it may be there.
-    pub fn unread_too(&self, e: anyhow::Error) -> anyhow::Error {
-        match self.not_read() {
-            unread if unread.is_empty() => e,
-            unread => failure(exit_of(&e), format!("{e:#} ({})", unread.join("; "))),
-        }
-    }
-
     /// What could not be read at all, as opposed to a workspace's own warnings.
     pub fn not_read(&self) -> Vec<String> {
         self.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.clone()).collect()
@@ -200,7 +194,7 @@ pub trait Terminal {
     /// Open workspaces and tabs: live when the terminal runs, else from what it last saved.
     fn read_open_state(&self) -> Result<OpenState>;
     /// The same, asking the tmux servers at `sockets` too, where saved workspaces were: one may run
-    /// and not be found (another PID namespace, a `tmux` of another name, a link moved since).
+    /// and not be found (a `tmux` of another name, a link moved since).
     fn read_open_state_at(&self, sockets: &[String]) -> Result<OpenState> {
         let _ = sockets;
         self.read_open_state()
@@ -217,6 +211,12 @@ pub trait Terminal {
     /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12"). `tmux_socket`:
     /// the tmux server to create it on; None is the one plain `tmux` uses (cmux ignores it).
     fn create_workspace(&self, name: &str, cwd: &str, tmux_socket: Option<&str>, tabs: &[LaunchTab]) -> Result<String>;
+    /// Records on the workspace `workspace_ref`, just created, that it is the saved one with the mark
+    /// `was` (`Workspace::mark`), whose own server can't be used: its name and server don't tell.
+    fn mark_moved(&self, workspace_ref: &str, was: &str) -> Result<()> {
+        let _ = (workspace_ref, was);
+        Ok(())
+    }
     /// Adds one tab to an open workspace.
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> Result<()>;
     /// Shows `url` in the terminal: points a browser already on its address (ignoring the `#` part)

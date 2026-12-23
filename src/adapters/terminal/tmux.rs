@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use super::procs::{self, Proc, Processes, System};
 use super::sockets::{self, At};
 use crate::adapters::process::{Output, ProcessRunner, Runner};
-use crate::domain::model::{Window, other_server, unique_name};
+use crate::domain::model::{Window, has_control, other_server, unique_name};
 use crate::domain::terminal::TerminalKind;
 use crate::error::{Exit, failure};
 use crate::ports::{
@@ -28,6 +28,8 @@ use crate::ports::{
 const NAME_OPTION: &str = "@sessionsnap_name";
 /// The tmux name the session got with it: once the session is renamed, the kept name is stale.
 const AS_OPTION: &str = "@sessionsnap_as";
+/// The mark of the saved workspace it was opened for, when that was on another server.
+const WAS_OPTION: &str = "@sessionsnap_was";
 /// Separates the fields of `list-panes` lines: a control character no name or path holds.
 const SEP: char = '\u{1f}';
 /// Longest wait for one tmux call.
@@ -97,6 +99,8 @@ struct Pane {
     /// The server's socket.
     socket: String,
     name: String,
+    /// `WAS_OPTION`.
+    was: Option<String>,
     window_name: String,
     window_id: String,
     window_layout: String,
@@ -332,7 +336,6 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                     asked.contains_key(s) || matches!((self.sockets.check)(s), Ok(At::Server | At::Unread(_)))
                 });
             }
-            let mut others = vec![];
             for socket in sockets.iter().filter(|&s| !self.only_current || s == current) {
                 let answer = asked
                     .entry(socket.clone())
@@ -342,7 +345,6 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                     // Another server took its path: only the newer one answers.
                     Ok(panes) if !self.is_server(pid, socket, panes, read.elsewhere.is_some()) => {
                         if guessed {
-                            others.push(socket.clone());
                             continue;
                         }
                         Err("another tmux server took its socket".to_string())
@@ -358,7 +360,6 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
                 }
             }
             if let Some((socket, why)) = why {
-                sockets.retain(|s| !others.contains(s));
                 missed.push(Missed { pid, sockets, socket, why, guessed });
             } else if !read_it {
                 hidden.push(pid);
@@ -429,13 +430,14 @@ impl<R: Runner, P: Processes> Tmux<R, P> {
 
     /// Every pane of one server; None when it doesn't run.
     fn panes(&self, on: On, wait: std::time::Duration) -> Result<Option<Vec<Pane>>> {
-        let (name_option, as_option) = (format!("#{{{NAME_OPTION}}}"), format!("#{{{AS_OPTION}}}"));
+        let [name_option, as_option, was_option] = [NAME_OPTION, AS_OPTION, WAS_OPTION].map(|o| format!("#{{{o}}}"));
         let fields = [
             "#{start_time}",
             "#{session_id}",
             "#{session_name}",
             name_option.as_str(),
             as_option.as_str(),
+            was_option.as_str(),
             "#{window_name}",
             "#{pane_id}",
             "#{pane_pid}",
@@ -625,6 +627,7 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
                     pinned: false,
                     tmux_socket: Some(pane.socket.clone()),
                     tmux_name: None,
+                    was: pane.was.clone(),
                     tabs: vec![tab],
                 }),
             }
@@ -699,6 +702,15 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
             self.arrange(on, &window, t);
         }
         Ok(reference(session, on.unwrap_or(&self.current_socket)))
+    }
+
+    fn mark_moved(&self, workspace_ref: &str, was: &str) -> Result<()> {
+        if has_control(was) {
+            return Err(failure(Exit::Error, "the workspace's mark has control characters"));
+        }
+        let (socket, session) = target(workspace_ref);
+        self.tmux_ok(socket.and_then(|s| self.on(s)), &["set-option", "-t", session, WAS_OPTION, was])?;
+        Ok(())
     }
 
     /// Into an open session each tab gets a window of its own: its saved neighbours may be
@@ -794,6 +806,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         session_name,
         kept_name,
         kept_as,
+        was,
         window_name,
         pane_id,
         pid,
@@ -814,6 +827,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         server: server.into(),
         socket: String::new(),
         name: if kept { kept_name } else { session_name }.into(),
+        was: Some(was.to_string()).filter(|w| !w.is_empty()),
         window_name: window_name.into(),
         window_id: window_id.into(),
         window_layout: layout.into(),
@@ -935,7 +949,7 @@ mod tests {
         /// `ps` fails.
         no_table: bool,
         hidden: Vec<u32>,
-        /// Servers gone at the second search.
+        /// Servers gone at the second search, hidden ones too.
         ends: Vec<u32>,
         searched: std::cell::Cell<bool>,
     }
@@ -954,11 +968,12 @@ mod tests {
             if self.blind {
                 bail!("`lsof` failed")
             }
-            let mut servers = self.servers.clone();
+            let (mut servers, mut hidden) = (self.servers.clone(), self.hidden.clone());
             if self.searched.replace(true) {
                 servers.retain(|s| !self.ends.contains(&s.pid));
+                hidden.retain(|pid| !self.ends.contains(pid));
             }
-            Ok(Found { servers, hidden: self.hidden.clone() })
+            Ok(Found { servers, hidden })
         }
     }
 
@@ -973,6 +988,7 @@ mod tests {
             name,
             kept,
             kept_as,
+            "",
             window,
             pane,
             &pid.to_string(),
@@ -1006,10 +1022,7 @@ mod tests {
             s if s.starts_with("/run/dead/") => Ok(At::Socket),
             _ => Ok(At::Server),
         };
-        let prepare = |s: &str| match (checks().check)(s)? {
-            At::Unread(why) => Err(why.to_string()),
-            _ => Ok(()),
-        };
+        let prepare = |s: &str| (checks().check)(s)?.startable();
         Sockets {
             resolve: |s| s.replace("/link/", "/run/"),
             check,
@@ -1488,6 +1501,12 @@ mod tests {
         let open = t.read_open_state().unwrap();
         assert_eq!((rows(&open).len(), messages(&open)), (1, vec![]));
         assert!(open.servers.unreadable.is_empty());
+        // One whose open files can't be read.
+        t.procs.servers = servers(&[DEFAULT]);
+        t.procs.hidden = vec![60];
+        t.procs.searched.set(false);
+        let open = t.read_open_state().unwrap();
+        assert_eq!((open.servers.unread, open.warnings), (vec![], vec![]));
     }
 
     #[test]
@@ -1718,6 +1737,20 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_session_carries_its_mark() {
+        let mut t = tmux(&[], FakeProcs::default());
+        t.mark_moved("$7@/tmp/tmux-501/default", "job $1@17.60").unwrap();
+        assert_eq!(t.runner.calls.borrow()[0], strings(&["set-option", "-t", "$7", WAS_OPTION, "job $1@17.60"]));
+        assert!(t.mark_moved("$7@/tmp/tmux-501/default", "$1\u{1f}x").is_err());
+        assert_eq!(t.runner.calls.borrow().len(), 1);
+        let marked = line("$7", "job", "job", "a", "%0", 100, "/w")
+            .replace(&format!("job{SEP}job{SEP}{SEP}"), &format!("job{SEP}job{SEP}job $1@17.60{SEP}"));
+        t.runner.panes = Some([marked, line("$8", "x", "", "a", "%1", 101, "/w")].join("\n"));
+        let was: Vec<_> = t.read_open_state().unwrap().workspaces.into_iter().map(|w| w.was).collect();
+        assert_eq!(was, [Some("job $1@17.60".to_string()), None]);
+    }
+
+    #[test]
     fn a_hash_in_a_name_folder_or_title_reaches_tmux_escaped() {
         let t = tmux(&[], FakeProcs::default());
         let tab = LaunchTab {
@@ -1756,7 +1789,7 @@ mod tests {
 
     #[test]
     fn a_renamed_session_drops_its_stale_kept_name_and_ids_carry_the_server_start() {
-        let renamed = ["1700", "$2", "work", "my.app", "my_app", "edit", "%3", "102", "/w", "@1", LAYOUT, "50"]
+        let renamed = ["1700", "$2", "work", "my.app", "my_app", "", "edit", "%3", "102", "/w", "@1", LAYOUT, "50"]
             .join(&SEP.to_string());
         let t = tmux(&[renamed, line("$3", "my_app", "my.app", "x", "%4", 103, "/w")], FakeProcs::default());
         let open = t.read_open_state().unwrap();
