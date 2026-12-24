@@ -14,6 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::adapters::getuid;
+
 /// Longest wait to connect, send or read the answer.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -115,18 +117,11 @@ pub fn peer_refusal(peer: u32, me: u32) -> Option<&'static str> {
 
 mod sys {
     unsafe extern "C" {
-        pub fn getuid() -> u32;
         #[cfg(target_os = "macos")]
         pub fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
         #[cfg(target_os = "linux")]
         pub fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, len: *mut u32) -> i32;
     }
-}
-
-/// This process's user ID.
-fn getuid() -> u32 {
-    // SAFETY: getuid takes nothing and cannot fail.
-    unsafe { sys::getuid() }
 }
 
 /// The user ID of the process at the other end of `stream`.

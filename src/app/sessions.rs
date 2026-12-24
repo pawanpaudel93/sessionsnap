@@ -46,16 +46,16 @@ fn scan(ctx: &Ctx, agent: Option<&str>, within: Duration) -> Result<Vec<SessionI
 }
 
 /// Sessions changed in the last `days` days (of every agent, or only `agent`), filtered by
-/// `search` text and `cwd` prefix, and the sessions open now (empty when the terminal cannot be
-/// read).
+/// `search` text and `cwd` prefix; the sessions open now (empty when the terminal cannot be read);
+/// and what could not be read of what is open.
 pub fn list(
     ctx: &Ctx,
     search: Option<&str>,
     cwd: Option<&str>,
     days: u64,
     agent: Option<&str>,
-) -> Result<(Vec<SessionInfo>, HashSet<SessionRef>)> {
-    let open = read_open(ctx.terminal.as_ref(), &ctx.agents).map(|s| s.open_sessions()).unwrap_or_default();
+) -> Result<(Vec<SessionInfo>, HashSet<SessionRef>, Vec<String>)> {
+    let state = read_open(ctx.terminal.as_ref(), &ctx.agents).unwrap_or_default();
     let needle = search.map(str::to_lowercase);
     let list: Vec<SessionInfo> = scan(ctx, agent, window(days, 86_400, "--days")?)?
         .into_iter()
@@ -69,16 +69,22 @@ pub fn list(
             })
         })
         .collect();
-    Ok((list, open))
+    Ok((list, state.open_sessions(), state.not_read()))
 }
 
 /// Sessions (of every agent, or only `agent`) active in the last `hours` hours that their history
-/// judges recoverable, that have a folder and are not open now; and the sessions open now.
-pub fn recent(ctx: &Ctx, hours: u64, agent: Option<&str>) -> Result<(Vec<SessionInfo>, HashSet<SessionRef>)> {
-    let open = read_open(ctx.terminal.as_ref(), &ctx.agents)?.open_sessions();
+/// judges recoverable, that have a folder and are not open now; the sessions open now; and what
+/// could not be read of what is open.
+pub fn recent(
+    ctx: &Ctx,
+    hours: u64,
+    agent: Option<&str>,
+) -> Result<(Vec<SessionInfo>, HashSet<SessionRef>, Vec<String>)> {
+    let state = read_open(ctx.terminal.as_ref(), &ctx.agents)?;
+    let open = state.open_sessions();
     let list: Vec<SessionInfo> = scan(ctx, agent, window(hours, 3600, "--hours")?)?
         .into_iter()
         .filter(|s| s.recoverable && s.cwd.is_some() && !open.contains(&SessionRef::new(&s.agent, &s.session_id)))
         .collect();
-    Ok((list, open))
+    Ok((list, open, state.not_read()))
 }

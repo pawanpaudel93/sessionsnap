@@ -248,11 +248,15 @@ fn import(ctx: &Ctx, file: &str, name: Option<String>, map: &[String], message: 
 /// the snapshot as stored ("main" for `save Main`).
 fn committed(commit: Commit) -> Outcome {
     match commit {
-        Commit::Unchanged { snapshot: name, version } => Outcome::ok(
-            json!({"snapshot": name, "version": version, "changed": false}),
-            format!("{name}: no changes since v{version}"),
-        )
-        .with_exit(Exit::NothingToDo),
+        Commit::Unchanged { snapshot: name, version, warnings } => {
+            let mut json = json!({"snapshot": name, "version": version, "changed": false});
+            let mut text = format!("{name}: no changes since v{version}");
+            if !warnings.is_empty() {
+                text.extend(warnings.iter().map(|w| format!("\n  ! {w}")));
+                json["warnings"] = json!(warnings);
+            }
+            Outcome::ok(json, text).with_exit(Exit::NothingToDo)
+        }
         Commit::Saved { version: v, changes, warnings } => Outcome::ok(
             json!({
                 "snapshot": v.snapshot, "version": v.version, "changed": true, "message": v.message, "changes": changes,
@@ -277,11 +281,31 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
                     json!({"title": t.title, "cwd": t.cwd, "agent": agent, "sessionId": id})
                 })
                 .collect();
-            json!({"name": w.name, "cwd": w.cwd, "tabs": tabs})
+            let mut row = json!({"name": w.name, "cwd": w.cwd, "tabs": tabs});
+            if let Some(socket) = &w.tmux_socket {
+                row["tmuxSocket"] = json!(socket);
+            }
+            if let Some(name) = &w.tmux_name {
+                row["tmuxName"] = json!(name);
+            }
+            if let Some(was) = &w.was {
+                row["movedFrom"] = json!(was);
+            }
+            row
         })
         .collect();
-    let text = open.workspaces.iter().map(|w| format!("{} ({} tabs)", w.name, w.tabs.len())).collect::<Vec<_>>();
-    Ok(Outcome::ok(json!({"live": open.live, "workspaces": rows}), text.join("\n")))
+    let line = |w: &crate::ports::OpenWorkspace| {
+        format!("{} ({} tabs){}", w.name, w.tabs.len(), human::server(&w.tmux_socket, "  "))
+    };
+    let mut text: Vec<String> = open.workspaces.iter().map(line).collect();
+    let mut out = json!({"live": open.live, "workspaces": rows});
+    // What is missing here; a workspace's own warnings are about saving it.
+    let unread = open.not_read();
+    if !unread.is_empty() {
+        out["warnings"] = json!(unread);
+        text.extend(unread.iter().map(|w| format!("! {w}")));
+    }
+    Ok(Outcome::ok(out, text.join("\n")))
 }
 
 fn list(ctx: &Ctx, cwd: Option<&str>) -> Result<Outcome> {
@@ -432,19 +456,22 @@ fn schedule(ctx: &Ctx, command: ScheduleCommand) -> Result<Outcome> {
             confirm_keep(ctx, &name, keep)?;
             let (s, first) = app::schedule::add(ctx, &name, &interval, keep)?;
             let every = format_interval(s.interval);
+            let listed = |warnings: &[String]| warnings.iter().map(|w| format!("\n  ! {w}")).collect::<String>();
             let (first_json, first_text) = match first {
-                Ok(Commit::Saved { version, .. }) => (
-                    json!({"saved": true, "version": version.version}),
+                Ok(Commit::Saved { version, warnings, .. }) => (
+                    json!({"saved": true, "version": version.version, "warnings": warnings}),
                     format!(
-                        "saved v{} ({}, {})",
+                        "saved v{} ({}, {}){}",
                         version.version,
                         human::count(version.workspaces.len(), "workspace"),
-                        human::count(tab_count(&version.workspaces), "tab")
+                        human::count(tab_count(&version.workspaces), "tab"),
+                        listed(&warnings)
                     ),
                 ),
-                Ok(Commit::Unchanged { version, .. }) => {
-                    (json!({"saved": false, "version": version}), format!("no changes since v{version}"))
-                }
+                Ok(Commit::Unchanged { version, warnings, .. }) => (
+                    json!({"saved": false, "version": version, "warnings": warnings}),
+                    format!("no changes since v{version}{}", listed(&warnings)),
+                ),
                 Err(e) => (json!({"saved": false, "reason": format!("{e:#}")}), format!("not saved yet ({e:#})")),
             };
             Ok(Outcome::ok(
@@ -666,7 +693,11 @@ fn plan_then_apply(ctx: &Ctx, source: PlanSource, plan_only: bool) -> Result<Out
     if plan.is_empty() {
         return Ok(Outcome::ok(
             json!({"plan": plan, "applied": false}),
-            format!("{}\nNothing to restore: everything is already open.", human::plan(&plan)),
+            format!(
+                "{}\nNothing to restore{}",
+                human::plan(&plan),
+                if plan.held { "." } else { ": everything is already open." }
+            ),
         )
         .with_exit(Exit::NothingToDo));
     }
@@ -717,14 +748,24 @@ fn sessions(
     agent: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Outcome> {
-    let (list, open) = app::sessions::list(ctx, search, cwd, days, agent)?;
+    let (list, open, not_read) = app::sessions::list(ctx, search, cwd, days, agent)?;
     let total = list.len();
     let list = &list[..limit.unwrap_or(total).min(total)];
     let rows: Vec<Value> = list
         .iter()
         .map(|s| json!({"session": session_json(s), "open": open.contains(&SessionRef::new(&s.agent, &s.session_id))}))
         .collect();
-    Ok(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(list, &open)))
+    let out = Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(list, &open));
+    Ok(with_unread(out, &not_read))
+}
+
+/// `out`, a list of sessions, with what could not be read: one of them may be open there.
+fn with_unread(mut out: Outcome, not_read: &[String]) -> Outcome {
+    if !not_read.is_empty() {
+        out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
+        out.json["warnings"] = json!(not_read);
+    }
+    out
 }
 
 /// A session as `sessions` and `recent` print it.
@@ -748,22 +789,25 @@ fn recent(
     if wants_plan {
         app::restore::require_terminal(ctx, plan_only)?;
     }
-    let (list, open) = app::sessions::recent(ctx, hours, agent)?;
+    let (list, open, not_read) = app::sessions::recent(ctx, hours, agent)?;
+    let noted = |out| with_unread(out, &not_read);
     if list.is_empty() {
         let text = format!("No agent sessions from the last {hours}h are missing from {}.", ctx.terminal.name());
         // A plan was asked for: the same empty plan as `restore --plan` gives.
         if wants_plan {
             let mut out = plan_then_apply(ctx, app::restore::sessions_source(&list), plan_only)?;
             out.text = text;
+            // The plan has them in its JSON.
+            out.text.extend(not_read.iter().map(|w| format!("\n! {w}")));
             return Ok(out);
         }
-        return Ok(Outcome::ok(json!({"sessions": []}), text).with_exit(Exit::NothingToDo));
+        return Ok(noted(Outcome::ok(json!({"sessions": []}), text)).with_exit(Exit::NothingToDo));
     }
     if !wants_plan {
         let total = list.len();
         let shown = &list[..limit.unwrap_or(total).min(total)];
         let rows: Vec<Value> = shown.iter().map(session_json).collect();
-        return Ok(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(shown, &open)));
+        return Ok(noted(Outcome::ok(json!({"sessions": rows, "total": total}), human::sessions(shown, &open))));
     }
     plan_then_apply(ctx, app::restore::sessions_source(&list), plan_only)
 }

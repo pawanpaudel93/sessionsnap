@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::agents::{Resume, find_session, flags_problem, problem, resume_status};
 use crate::domain::capture;
 use crate::domain::known::{KnownSessions, Launch, UNKNOWN_FLAGS};
-use crate::domain::model::{SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref};
+use crate::domain::model::{
+    SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref, unique_name,
+};
 use crate::error::{Exit, failure};
 use crate::ports::{AgentCatalog, OpenState, Snapshots};
 
@@ -169,6 +171,8 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
                 return Err(failure(Exit::Refused, format!("the snapshot already has a workspace named '{to}'")));
             }
             ws[i].name = to.to_string();
+            // The name asked for is the session's too, not only this snapshot's.
+            ws[i].tmux_name = None;
         }
         Op::WsColor { ws: w, color } => {
             let i = find_ws(ws, w)?;
@@ -188,8 +192,22 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
             let open = ctx
                 .open
                 .ok_or_else(|| failure(Exit::TerminalUnreachable, "adding an open workspace needs cmux's state"))?;
-            let (mut captured, notes) = capture::capture(open, ctx.agents, std::slice::from_ref(w))?;
-            add_workspace(ws, captured.remove(0))?;
+            let (mut captured, mut notes) =
+                capture::capture(open, ctx.agents, std::slice::from_ref(w)).map_err(|e| open.unread_too(e))?;
+            capture::follow(ws, open, &captured);
+            let mut new = captured.remove(0);
+            notes.extend(open.not_read());
+            // tmux: a session is told by its server too, and numbered beside a namesake.
+            if let Some(current) = open.servers.current.as_deref() {
+                if let Some(i) = capture::same(ws, &new, Some(current)) {
+                    new.name = ws[i].name.clone();
+                } else {
+                    let mut used = ws.iter().map(|w| w.name.clone()).collect();
+                    let name = unique_name(new.session_name(), &mut used);
+                    capture::name_as(&mut new, name);
+                }
+            }
+            add_workspace(ws, new)?;
             return Ok(notes);
         }
         Op::WsFrom { from, ws: w } => {
@@ -399,6 +417,8 @@ mod tests {
                 cwd: "/w/a".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![
                     agent_tab("claude", "one", "/w/a", A),
@@ -412,6 +432,8 @@ mod tests {
                 cwd: "/w/b".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![agent_tab("claude", "two", "/w/b", B)],
             },
@@ -620,11 +642,14 @@ mod tests {
                 cwd: "/w/c".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![],
             }],
         });
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),

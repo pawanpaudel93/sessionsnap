@@ -243,7 +243,9 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               it was added in (cmux or tmux), even when sessionsnap is not running. Like any save, a
               run with no changes writes nothing, so its history holds one version per change. Runs
               are skipped while that terminal is not running or shows no workspaces, and so is a run from the other
-              terminal (<code translate="no">schedule run</code> by hand inside it). cmux, in its default
+              terminal (<code translate="no">schedule run</code> by hand inside it). While tmux's default
+              server is down and only others run, a run saves those and keeps the default one's sessions as
+              they were. cmux, in its default
               socket mode, only answers programs started inside it, so a scheduled run (started by launchd)
               saves from the state cmux writes every few seconds, and says so. Automatic snapshots are listed apart
               from the ones you save, and only their schedule saves to them; to keep a version for
@@ -259,6 +261,15 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               or started it: after moving tools off that <code translate="no">PATH</code>, run
               <code translate="no">schedule edit</code> from a shell with the new one, or remove the
               schedule and add it again.
+            </p>
+            <p>
+              A pipeline that starts a new tmux server for each job adds a version at almost every run, so
+              the newest 50 can cover only about a day at <code translate="no">30m</code>. Keep more with
+              <code translate="no">sessionsnap schedule edit &lt;name&gt; --keep 500</code>, or save only the
+              default server with
+              <code translate="no">SESSIONSNAP_TMUX_SERVERS=current sessionsnap schedule edit &lt;name&gt; --interval 30m</code>
+              (later <code translate="no">schedule edit</code> and <code translate="no">start</code> need the
+              variable too).
             </p>
             <div class="table-wrap">
               <table class="data-table stack">
@@ -296,7 +307,21 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
               <code translate="no">save</code> writes nothing and exits 3.
             </p>
             <p>
-              tmux doesn't say which agent runs in a pane, so sessionsnap looks under the pane's shell
+              Every tmux server you run is read, also those started with
+              <code translate="no">tmux -S</code>, <code translate="no">tmux -L</code> or another
+              <code translate="no">TMUX_TMPDIR</code>. A session on one of them is restored on that
+              server; when its socket can't be used (its folder is gone, or another user could change
+              it), the plan says why and the session opens on the default server. A server that runs
+              but can't be read is named in a warning, and what was saved from it stays in the
+              snapshot and is not opened again; one in a container isn't read
+              from outside it, unless plain <code translate="no">tmux</code> reaches it (then without its agents). Sessions
+              with one name on two servers are saved as
+              <code translate="no">main</code> and <code translate="no">main (2)</code>.
+              <code translate="no">SESSIONSNAP_TMUX_SERVERS=current</code> reads only the server plain
+              <code translate="no">tmux</code> uses.
+            </p>
+            <p>
+              tmux doesn't say which agent runs in a pane, so sessionsnap looks in the pane, and under its shell,
               for an agent's process and reads its arguments exactly. The session is the one they name
               (<code translate="no">--resume &lt;id&gt;</code>, <code translate="no">codex resume &lt;id&gt;</code>);
               else, for Claude Code, Codex and Pi, the one session in that folder changed since the agent
@@ -688,6 +713,7 @@ To apply: sessionsnap apply p20261012094107123</code></pre>
                   <tr><td>Codex sessions (read)</td><td><code translate="no">~/.codex/sessions</code>; <code translate="no">SESSIONSNAP_CODEX_DIR</code> (another <code translate="no">~/.codex</code>)</td></tr>
                   <tr><td>cmux binary</td><td><code translate="no">cmux</code> on <code translate="no">PATH</code>; <code translate="no">SESSIONSNAP_CMUX_BIN</code></td></tr>
                   <tr><td>tmux binary</td><td><code translate="no">tmux</code> on <code translate="no">PATH</code>; <code translate="no">SESSIONSNAP_TMUX_BIN</code></td></tr>
+                  <tr><td>tmux servers (read)</td><td>every one you run; <code translate="no">SESSIONSNAP_TMUX_SERVERS=current</code> (only the one plain <code translate="no">tmux</code> uses)</td></tr>
                   <tr><td>cmux state file (read)</td><td><code translate="no">~/Library/Application Support/cmux/session-com.cmuxterm.app.json</code>; <code translate="no">SESSIONSNAP_CMUX_STATE</code></td></tr>
                   <tr><td>cmux socket (web UI)</td><td><code translate="no">$CMUX_SOCKET_PATH</code> (or its older name <code translate="no">$CMUX_SOCKET</code>), else the path in <code translate="no">~/Library/Application Support/cmux/last-socket-path</code>; <code translate="no">SESSIONSNAP_CMUX_SOCKET</code></td></tr>
                   <tr><td>cmux palette config</td><td><code translate="no">~/.config/cmux/cmux.json</code> (on Linux, <code translate="no">$XDG_CONFIG_HOME/cmux/cmux.json</code> when that is set); <code translate="no">SESSIONSNAP_CMUX_CONFIG</code></td></tr>

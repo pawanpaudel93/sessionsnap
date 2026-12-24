@@ -23,6 +23,61 @@ pub struct OpenState {
     pub workspaces: Vec<OpenWorkspace>,
     /// What could not be read as it should, for the save to note.
     pub warnings: Vec<OpenWarning>,
+    /// tmux: its servers beyond the sessions read. Empty for cmux.
+    pub servers: Servers,
+}
+
+/// What to know about tmux's servers (one per socket) besides their sessions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Servers {
+    /// The socket plain `tmux` uses here: the server this runs in, else the default one.
+    pub current: Option<String>,
+    /// The current server runs, with or without sessions.
+    pub current_runs: bool,
+    /// Sockets of servers that run but can't be read: what they hold may still be open.
+    pub unreadable: Vec<String>,
+    /// Only the current server is asked, because the user said so.
+    pub only_current: bool,
+    /// Sockets of the servers that run and were left out for that.
+    pub not_asked: Vec<String>,
+    /// Servers could not be looked for: any but the current one may run.
+    pub unknown: bool,
+    /// The servers of `unreadable`, those whose socket another server took, and those whose sockets
+    /// can't be told.
+    pub unread: Vec<Unread>,
+    /// Sockets of the servers that were read.
+    pub read: Vec<String>,
+    /// Those of them with a session, and when each started (seconds since the epoch).
+    pub starts: Vec<(String, u64)>,
+    /// Those of them whose processes can't be seen from here (`ps` failed, or the current server is in
+    /// another container): which agents run in their tabs isn't known.
+    pub unseen: Vec<String>,
+    /// What runs on every server that was not read, for `domain::running` to find agents in.
+    pub processes: Vec<TabProcess>,
+    /// The agent sessions found there: open, in a tab that can't be named.
+    pub sessions: HashSet<SessionRef>,
+}
+
+/// A tmux server that runs but was not read: its process, its sockets, and when it started (seconds
+/// since the epoch; 0 when that can't be told).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unread {
+    pub pid: u32,
+    pub started: u64,
+    /// When they can't be told: those of the saved workspaces, and the current server's, that its
+    /// command line allows.
+    pub sockets: Vec<String>,
+}
+
+/// Where a workspace saved from a tmux server reopens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reopen {
+    /// The terminal has no servers (cmux).
+    Anywhere,
+    /// On the server at this socket, started again if needed.
+    On(String),
+    /// Its server can't be used, for the reason `why`: on the default server, at `default`.
+    Moved { default: String, why: String },
 }
 
 /// A note about what is open: about one workspace (`save -w` shows only its own), or all.
@@ -43,6 +98,13 @@ pub struct OpenWorkspace {
     pub git_branch: Option<String>,
     /// Pinned to the top of the terminal's workspace list.
     pub pinned: bool,
+    /// tmux: its server's socket, with its folder resolved.
+    pub tmux_socket: Option<String>,
+    /// tmux: the session's name, when `name` was numbered (`Workspace::tmux_name`).
+    pub tmux_name: Option<String>,
+    /// tmux: the mark of the saved workspace it was opened for on another server than its own
+    /// (`Terminal::create_workspace`).
+    pub was: Option<String>,
     pub tabs: Vec<OpenTab>,
     /// tmux: its windows, in order, each with how many of `tabs` it holds and its layout. Empty
     /// for cmux.
@@ -89,9 +151,15 @@ impl OpenTab {
 }
 
 impl OpenState {
-    /// Every agent session open in a tab.
+    /// Every agent session open in a tab, or on a tmux server that was not read.
     pub fn open_sessions(&self) -> HashSet<SessionRef> {
-        self.workspaces.iter().flat_map(|w| &w.tabs).filter_map(OpenTab::session).collect()
+        let tabs = self.workspaces.iter().flat_map(|w| &w.tabs).filter_map(OpenTab::session);
+        tabs.chain(self.servers.sessions.iter().cloned()).collect()
+    }
+
+    /// What could not be read at all, as opposed to a workspace's own warnings.
+    pub fn not_read(&self) -> Vec<String> {
+        self.warnings.iter().filter(|w| w.workspace.is_none()).map(|w| w.message.clone()).collect()
     }
 }
 
@@ -125,8 +193,33 @@ pub trait Terminal {
     fn ensure_running(&self) -> Result<()>;
     /// Open workspaces and tabs: live when the terminal runs, else from what it last saved.
     fn read_open_state(&self) -> Result<OpenState>;
-    /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12").
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[LaunchTab]) -> Result<String>;
+    /// The same, asking the tmux servers at `sockets` too, where saved workspaces were: one may run
+    /// and not be found (a `tmux` of another name, a link moved since).
+    fn read_open_state_at(&self, sockets: &[String]) -> Result<OpenState> {
+        let _ = sockets;
+        self.read_open_state()
+    }
+    /// The path of the tmux socket `socket` now, with the links in its folder resolved.
+    fn real_socket(&self, socket: &str) -> String {
+        socket.to_string()
+    }
+    /// Where a workspace saved from the tmux server at `socket` reopens.
+    fn reopen_on(&self, socket: &str) -> Reopen {
+        let _ = socket;
+        Reopen::Anywhere
+    }
+    /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12"). `tmux_socket`:
+    /// the tmux server to create it on; None is the one plain `tmux` uses (cmux ignores it). `was`:
+    /// the mark (`Workspace::mark`) of the saved one it is, when that one's own server can't be used:
+    /// its name and server don't tell. It is recorded before any tab is added, since one may fail.
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        was: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> Result<String>;
     /// Adds one tab to an open workspace.
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> Result<()>;
     /// Shows `url` in the terminal: points a browser already on its address (ignoring the `#` part)

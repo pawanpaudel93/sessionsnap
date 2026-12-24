@@ -22,7 +22,8 @@ function takeToken() {
 }
 let TOKEN = takeToken();
 const main = document.getElementById("main");
-const state = { view: "list", snapshot: null, tab: "edit", version: null, hours: 24 };
+// `saved`: the last save's warnings (what it left out), shown until another view opens.
+const state = { view: "list", snapshot: null, tab: "edit", version: null, hours: 24, saved: null };
 const pending = new Map(); // snapshot name → unsaved edit ops, as `sessionsnap edit --batch` takes them
 const bases = new Map(); // snapshot name → the version its pending edits were last previewed on
 const rebased = new Set(); // snapshot names whose pending edits were moved onto a newer version
@@ -274,6 +275,11 @@ function tilde(p) { return (p || "").replace(/^\/Users\/[^/]+(?=\/|$)/, "~"); }
 // A folder for display: `~` for the home folder, cut at the start when it is too long (the `path`
 // class), so the project folder at its end stays in view; the marks keep "~/" at the start.
 function pathText(p) { return `\u200e${tilde(p)}\u200e`; }
+// The tmux server a workspace is on, when it isn't the usual one: " · tmux server <socket>".
+function onServer(w) {
+  const socket = w.tmuxSocket;
+  return !socket || /^(\/private)?\/tmp\/tmux-\d+\/default$/.test(socket) ? "" : ` · tmux server ${tilde(socket)}`;
+}
 // A tab's folder relative to its workspace's: "" when the same.
 function relPath(cwd, base) {
   if (!cwd || cwd === base) return "";
@@ -330,7 +336,7 @@ function runsLabel(t) {
 }
 
 function go(view, extra = {}) {
-  Object.assign(state, { view }, extra);
+  Object.assign(state, { view, saved: null }, extra);
   render();
 }
 
@@ -432,7 +438,7 @@ async function viewList() {
     // The CLI may store it under an existing name that differs only in case.
     const saved = r.result.snapshot;
     toast(r.exit === 3 ? `${saved}: nothing changed since the last version` : `Saved ${saved} v${r.result.version}`);
-    go("snapshot", { snapshot: saved, tab: "edit", version: null });
+    go("snapshot", { snapshot: saved, tab: "edit", version: null, saved: r.result.warnings });
   }, { class: "primary" });
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") save.click(); });
   // The file is read here and sent as input: the server never opens a file the page names.
@@ -464,7 +470,8 @@ async function viewList() {
     const first = r.result.firstSave;
     toast(`Saving ${n} every ${r.result.schedule.interval}` +
       (first.reason ? ` (first save skipped: ${first.reason})` : ""));
-    render();
+    if (first.warnings?.length) go("snapshot", { snapshot: n, tab: "edit", version: null, saved: first.warnings });
+    else render();
   }, { title: `Save what is open in ${TERMINAL} now and every interval (launchd on macOS, systemd on Linux)` });
   autoName.addEventListener("keydown", (e) => { if (e.key === "Enter") addAuto.click(); });
   const list = (items) => h("ul", { class: "list" }, items.map((s) => {
@@ -527,6 +534,7 @@ async function viewSnapshot() {
     const r = await sessionsnap(["schedule", "run", name]);
     toast(r.result.skipped ? `Skipped: ${r.result.reason}`
       : r.exit === 3 ? "Nothing changed since the last version." : `Saved v${r.result.version}: ${r.result.message}`);
+    state.saved = r.result.warnings;
     render();
   }, { title: `Save what is open in ${TERMINAL} now, as the schedule does` });
   const exportFile = actionButton("Export", async () => {
@@ -544,6 +552,7 @@ async function viewSnapshot() {
     if (opsOf(name).length) return toast("Save or discard your edits first.", "error");
     const r = await sessionsnap(["save", name]);
     toast(r.exit === 3 ? "Nothing changed since the last version." : `Saved v${r.result.version}: ${r.result.message}`);
+    state.saved = r.result.warnings;
     render();
   }, { title: `Save what is open in ${TERMINAL} now as a new version` });
   const del = h("button", { class: "icon remove", title: "Delete snapshot", "aria-label": "Delete snapshot" }, icon("trash"));
@@ -589,6 +598,7 @@ async function viewSnapshot() {
     h("div", {},
       h("div", { class: "crumb" }, h("button", { class: "link", onclick: () => go("list") }, icon("back"), "Snapshots")),
       h("div", { class: "page-title" }, h("h1", {}, title), rename, h("span", { class: "grow" }), exportFile, update, del)),
+    warningList(state.saved),
     sched ? schedulePanel(sched) : null,
     tabs,
     body);
@@ -686,7 +696,7 @@ async function renderEdit(name) {
       } }, allOpen ? "Collapse all" : "Expand all")),
     h("div", { class: "hint" }, "Double-click a name to rename · drag tabs, or use their buttons, to reorder or move"),
     h("div", { class: "ws-list" }, workspaces.map((w, wi) => editWorkspace(name, w, wi, workspaces.map((x) => x.name)))),
-    addWorkspace(name, new Set(workspaces.map((w) => w.name))),
+    addWorkspace(name, workspaces),
     saveBar(name));
 }
 
@@ -756,6 +766,7 @@ function editWorkspace(name, w, wi, names) {
       h("div", { class: "row" }, title, h("span", { class: "pill" }, w.tabs.length)),
       h("div", { class: "sub" },
         h("span", { class: "mono muted ellipsis path", title: w.cwd }, pathText(w.cwd)),
+        onServer(w) ? h("span", { class: "mono faint ellipsis", title: w.tmuxSocket }, onServer(w)) : null,
         w.gitBranch ? h("span", { class: "branch mono faint ellipsis", title: `git branch ${w.gitBranch}` }, icon("branch"), w.gitBranch) : null)),
     h("div", { class: "actions" },
       iconButton("pencil", "Rename workspace", () => title.startEdit()),
@@ -865,7 +876,8 @@ function picker(placeholder, load, { immediate = false, emptyNote = "Nothing to 
       ? items.map((it) => h("li", {}, h("button", { class: "pick", onclick: it.pick },
         h("span", { class: "ellipsis" }, it.label),
         it.sub ? h("span", { class: "muted small ellipsis" }, it.sub) : null)))
-      : [h("li", { class: "note" }, input.value.trim() ? "No matches." : emptyNote)]));
+      : [h("li", { class: "note" }, input.value.trim() ? "No matches." : emptyNote)]),
+      ...(items.notes || []).map((n) => h("li", { class: "note" }, n)));
   };
   // `load` returns null for "nothing typed yet": the list then stays empty.
   // Only the newest search shows its results; one that finishes later is dropped.
@@ -914,8 +926,25 @@ function addTabRow(w) {
   return h("div", {}, h("div", { class: "add-row" }, sessions, shell), slot);
 }
 
+// Those of the workspaces `open` in the terminal that a snapshot with `workspaces` doesn't have.
+function notSaved(open, workspaces) {
+  const have = new Set(workspaces.map((w) => w.name));
+  // tmux: a session is told by its server and its own name there, not the number it gets here.
+  const session = (w) => JSON.stringify([w.tmuxSocket, w.tmuxName || w.name]);
+  const sessions = new Set(workspaces.filter((w) => w.tmuxSocket).map(session));
+  // Saved without a server (0.2.1 or older): by its name.
+  const older = new Set(workspaces.filter((w) => !w.tmuxSocket).map((w) => w.name));
+  // Moved to the default server by a restore: it carries the name and ID of the one saved here,
+  // unless that one is open on its own server again.
+  const now = new Set(open.map(session));
+  const moved = new Set(workspaces.filter((w) => !now.has(session(w))).map((w) => `${w.name} ${w.cmuxWorkspaceId}`));
+  const has = (w) => moved.has(w.movedFrom) || older.has(w.name) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
+  return open.filter((w) => !has(w));
+}
+
 // "+ Add workspace": one open in the terminal now, or one copied from another snapshot.
-function addWorkspace(name, have) {
+function addWorkspace(name, workspaces) {
+  const have = new Set(workspaces.map((w) => w.name));
   const wrap = h("div", {});
   const closed = () => h("button", { class: "add-ws", onclick: () => wrap.replaceChildren(panel()) }, icon("plus"), "Add workspace");
   const panel = () => {
@@ -924,10 +953,11 @@ function addWorkspace(name, have) {
       const p = picker(`Filter workspaces open in ${TERMINAL}`, async (q, wanted) => {
         const r = await sessionsnap(["open"], undefined, wanted);
         if (!r) return null;
-        return r.result.workspaces
-          .filter((w) => !have.has(w.name))
+        const found = notSaved(r.result.workspaces, workspaces)
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
-          .map((w) => ({ label: w.name, sub: plural(w.tabs.length, "tab"), pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
+          .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
+        // A tmux server that can't be read: what it has is missing here.
+        return Object.assign(found, { notes: r.result.warnings });
       }, { immediate: true, emptyNote: `Every workspace open in ${TERMINAL} is already in this snapshot.` });
       slot.replaceChildren(p);
       p.focusInput();
@@ -1182,7 +1212,7 @@ async function renderRestore(name) {
     label(expanded.has(key));
     return h("div", { class: "ws" },
       h("div", { class: "ws-head" }, toggle,
-        h("label", { class: "grow" }, wsBox, h("span", { class: "name ellipsis" }, w.name)),
+        h("label", { class: "grow" }, wsBox, h("span", { class: "name ellipsis", title: onServer(w) ? w.tmuxSocket : null }, w.name, onServer(w))),
         h("span", { class: "pill" }, w.tabs.length)),
       bodyEl);
   });
@@ -1232,7 +1262,11 @@ async function showPlan(out, args, notice) {
 function renderPlan(r, remake) {
   const plan = r.result.plan;
   if (r.exit === 3 || plan.actions.length === 0) {
-    return h("div", { class: "banner ok" }, icon("check"), "Nothing to restore: everything is already open.");
+    if (!plan.held && !plan.warnings.length) return h("div", { class: "banner ok" }, icon("check"), "Nothing to restore: everything is already open.");
+    return h("div", { class: "plan" },
+      h("div", { class: `banner ${plan.held ? "caution" : "ok"}` }, icon(plan.held ? "warn" : "check"),
+        plan.held ? "Nothing to restore: some of it may still be open where sessionsnap can't look." : "Nothing to restore: everything is already open."),
+      ...planNotes(plan));
   }
   const tabs = plan.actions.reduce((n, a) => n + a.tabs.length, 0);
   const apply = actionButton(`Open ${plural(tabs, "tab")}`, async () => {
@@ -1250,14 +1284,25 @@ function renderPlan(r, remake) {
     h("h2", {}, "This will open"),
     h("div", {}, plan.actions.map((a) => h("div", { class: "group" },
       h("div", { class: "row" }, icon(a.action === "create-workspace" ? "plus" : "chevron"),
-        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name)) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName))),
+        a.action === "create-workspace" ? h("span", {}, "New workspace ", h("strong", {}, a.name), onServer(a)) : h("span", {}, "Add to ", h("strong", {}, a.workspaceName), onServer(a))),
       h("ul", {}, a.tabs.map((t) => h("li", { class: "ellipsis" }, t.title, t.type !== "agent" && t.command ? h("span", { class: "mono" }, `  runs: ${t.command}`) : null)))))),
+    ...planNotes(plan),
+    h("div", { class: "row" }, h("span", { class: "grow" }), apply));
+}
+
+// What a plan leaves out, and what to know before applying it.
+function planNotes(plan) {
+  return [
     plan.skipped.length
       ? h("details", {}, h("summary", {}, `${plan.skipped.length} already open or skipped`),
         h("ul", { class: "muted small" }, plan.skipped.map((s) => h("li", {}, s))))
       : null,
-    plan.warnings.length ? h("ul", { class: "banner caution warnings" }, plan.warnings.map((w) => h("li", {}, w))) : null,
-    h("div", { class: "row" }, h("span", { class: "grow" }), apply));
+    warningList(plan.warnings),
+  ];
+}
+
+function warningList(warnings) {
+  return warnings?.length ? h("ul", { class: "banner caution warnings" }, warnings.map((w) => h("li", {}, w))) : null;
 }
 
 function renderSteps(result) {
@@ -1281,6 +1326,7 @@ async function viewRecent() {
   return h("section", { class: "stack" },
     h("div", { class: "row" }, h("div", { class: "grow" }, h("h1", {}, `Not open in ${TERMINAL}`),
       h("p", { class: "muted small" }, "Agent sessions you used recently that have no tab now.")), pick),
+    warningList(r.result.warnings),
     sessions.length === 0
       ? h("div", { class: "empty" }, h("strong", {}, "Nothing missing"), `Every recent agent session has a tab in ${TERMINAL}.`)
       : h("div", { class: "stack" },

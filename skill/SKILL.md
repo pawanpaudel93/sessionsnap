@@ -11,7 +11,14 @@ and reopens only what is missing. Claude Code, Codex and Pi are fully supported 
 histories are read); 14 more agents are resumed with cmux's documented commands, only when started
 without flags (`sessionsnap agents --json` lists them). Inside tmux it saves and restores tmux
 sessions instead (it uses the terminal it runs in; `--terminal cmux|tmux` picks one); there, a pane whose agent session can't be told
-is saved as a plain tab, and `save` says so.
+is saved as a plain tab, and `save` says so. Sessions on every tmux server of the user are read (`tmux -S`,
+`-L`, another `TMUX_TMPDIR`), each with its server's `tmuxSocket`, and restored on that server. A server that
+can't be read is named in the `warnings` of `open`, `save`, `recent`, `sessions` and plans: tell the user. A plan with
+`"held": true` left out workspaces that may still be open on such a server, or agents of an open one that can't
+be seen from where sessionsnap runs, so an empty one doesn't mean that everything is open. With
+`SESSIONSNAP_TMUX_SERVERS=current` only the server plain `tmux` uses is read. On macOS, outside both terminals,
+pass `--terminal tmux` when only other tmux servers have sessions. A server in a
+container isn't read from outside it (only plain `tmux`'s is, without its agents): run sessionsnap in there. `tmuxName` is a session's own name when another server's session has it too (`main (2)`).
 
 ## Rules
 
@@ -69,7 +76,7 @@ is saved as a plain tab, and `save` says so.
 | Move a snapshot to another machine | `sessionsnap export <name>[@v] -o <file> --json`, there `sessionsnap import <file> [--as <name>] [--map <old>=<new>] --json` (only the snapshot; show the user the plan's tab commands before restoring a file from someone else) |
 | Save automatically every interval (launchd on macOS, systemd on Linux) | `sessionsnap schedule add <name> --interval 30m --json` (a new name; saves once now) |
 | Automatic snapshots | `sessionsnap schedule list --json` (`running`; `lastRun.result` is `saved` or `unchanged` with its `version`, or `skipped` or `failed` with its `reason`); `list --json` rows of automatic ones have `schedule` |
-| Pause / resume / change one | `sessionsnap schedule stop\|start <name> --json`, `sessionsnap schedule edit <name> --interval 2h --json`; versions kept: `--keep N` on `add` or `edit` (default 50, 0 keeps all) |
+| Pause / resume / change one | `sessionsnap schedule stop\|start <name> --json`, `sessionsnap schedule edit <name> --interval 2h --json`; versions kept: `--keep N` on `add` or `edit` (default 50, 0 keeps all; a pipeline with a new tmux server per job fills them fast: use a higher `--keep`, or put `SESSIONSNAP_TMUX_SERVERS=current` before `schedule edit` to save only the default server) |
 | Save one now | `sessionsnap schedule run <name> --json` |
 | Make it a normal snapshot | `sessionsnap schedule remove <name> --json` (versions kept; `save` to an automatic one is refused, exit 4) |
 | Preview edits without saving | `sessionsnap edit <name> --batch - --dry-run --json` (ops on stdin); save them with `--base <baseVersion>` from the preview, which exits 6 if the snapshot changed since |

@@ -4,6 +4,41 @@ All notable changes to sessionsnap are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- tmux: sessions on every tmux server you run are found, not only the default one's: servers
+  started with `tmux -S <path>`, `tmux -L <name>` or another `TMUX_TMPDIR` (a pipeline's, say).
+  Each session is saved with its server's socket (`tmuxSocket`) and restored on that server, or on
+  the default one, with a warning in the plan, when that socket can't be used (its folder is gone,
+  or another user could change it); later saves and restores know it there. `open`, `show`, plans and the web UI name the server when it
+  isn't the usual one. Snapshots saved before this restore as they did.
+- tmux: sessions with the same name on two servers are told apart: the second is `main (2)`, and is
+  restored on its server as `main` (`tmuxName`).
+- tmux: a server in a container that shares its socket with this machine is named in a warning but not
+  connected to, since tmux would hand it your environment. Only the one plain `tmux` reaches still is.
+- tmux: when which agents run can't be seen (`ps` fails, or sessionsnap runs in a container and tmux
+  outside it), a save keeps those already saved, and a restore doesn't add them again.
+- `SESSIONSNAP_TMUX_SERVERS=current` reads only the server plain `tmux` uses, as before.
+
+### Changed
+
+- tmux: a restore plan made by an older version may have to be made again (`apply` exits 6).
+
+### Fixed
+
+- tmux: an agent session open on another tmux server counts as open, so `recent` no longer lists it
+  and a restore no longer resumes it a second time. One on a server that runs but can't be read
+  isn't resumed either; the plan names the server and has `"held": true`, and `open`, `save`, `recent` and `sessions` warn
+  about it.
+- tmux: a restore opens `Main` again when only `main` is open: tmux has them as two sessions.
+- tmux: an agent that tmux runs directly (`tmux new-session 'claude …'`), with no shell, is found.
+- Web UI: saving, updating and starting an automatic snapshot show what was left out, as the CLI does.
+- The question before a restore shows control characters in a workspace's or tab's name as text.
+- tmux: while the default server is down and only others run (after a reboot, say), an automatic
+  snapshot keeps the default one's sessions as they were and saves the rest.
+
 ## [0.2.1] - 2026-11-12
 
 ### Fixed
