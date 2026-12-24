@@ -155,12 +155,10 @@ impl Terminal for Detected {
         name: &str,
         cwd: &str,
         tmux_socket: Option<&str>,
+        was: Option<&str>,
         tabs: &[crate::ports::LaunchTab],
     ) -> anyhow::Result<String> {
-        self.get().create_workspace(name, cwd, tmux_socket, tabs)
-    }
-    fn mark_moved(&self, workspace_ref: &str, was: &str) -> anyhow::Result<()> {
-        self.get().mark_moved(workspace_ref, was)
+        self.get().create_workspace(name, cwd, tmux_socket, was, tabs)
     }
     fn add_tab(&self, workspace_ref: &str, tab: &crate::ports::LaunchTab) -> anyhow::Result<()> {
         self.get().add_tab(workspace_ref, tab)

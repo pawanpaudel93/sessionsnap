@@ -926,15 +926,25 @@ function addTabRow(w) {
   return h("div", {}, h("div", { class: "add-row" }, sessions, shell), slot);
 }
 
-// "+ Add workspace": one open in the terminal now, or one copied from another snapshot.
-function addWorkspace(name, workspaces) {
+// Those of the workspaces `open` in the terminal that a snapshot with `workspaces` doesn't have.
+function notSaved(open, workspaces) {
   const have = new Set(workspaces.map((w) => w.name));
   // tmux: a session is told by its server and its own name there, not the number it gets here.
   const session = (w) => JSON.stringify([w.tmuxSocket, w.tmuxName || w.name]);
   const sessions = new Set(workspaces.filter((w) => w.tmuxSocket).map(session));
   // Saved without a server (0.2.1 or older): by its name.
   const older = new Set(workspaces.filter((w) => !w.tmuxSocket).map((w) => w.name));
-  const has = (w) => older.has(w.name) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
+  // Moved to the default server by a restore: it carries the name and ID of the one saved here,
+  // unless that one is open on its own server again.
+  const now = new Set(open.map(session));
+  const moved = new Set(workspaces.filter((w) => !now.has(session(w))).map((w) => `${w.name} ${w.cmuxWorkspaceId}`));
+  const has = (w) => moved.has(w.movedFrom) || older.has(w.name) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
+  return open.filter((w) => !has(w));
+}
+
+// "+ Add workspace": one open in the terminal now, or one copied from another snapshot.
+function addWorkspace(name, workspaces) {
+  const have = new Set(workspaces.map((w) => w.name));
   const wrap = h("div", {});
   const closed = () => h("button", { class: "add-ws", onclick: () => wrap.replaceChildren(panel()) }, icon("plus"), "Add workspace");
   const panel = () => {
@@ -943,8 +953,7 @@ function addWorkspace(name, workspaces) {
       const p = picker(`Filter workspaces open in ${TERMINAL}`, async (q, wanted) => {
         const r = await sessionsnap(["open"], undefined, wanted);
         if (!r) return null;
-        const found = r.result.workspaces
-          .filter((w) => !has(w))
+        const found = notSaved(r.result.workspaces, workspaces)
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
           .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
         // A tmux server that can't be read: what it has is missing here.

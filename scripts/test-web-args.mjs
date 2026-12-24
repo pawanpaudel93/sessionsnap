@@ -64,6 +64,24 @@ assert.deepEqual(listable([{ name: "work" }, { name: "--x" }, { name: "-y" }]),
 assert.deepEqual(listable([]), { shown: [], hidden: 0 });
 console.log("web page list: leaves out names starting with --");
 
+// `notSaved` in app.js: the open workspaces that "Add workspace" offers.
+const nts = src.match(/^function notSaved\(open, workspaces\) \{\n[\s\S]*?\n\}\n/m);
+assert.ok(nts, "app.js has no top-level function notSaved");
+{
+  const notSaved = new Function(`${nts[0]}; return notSaved;`)();
+  const [pipe, usual] = ["/p/s", "/tmp/tmux-1/default"];
+  const saved = [{ name: "job", tmuxSocket: pipe, cmuxWorkspaceId: "$0@1.2" }];
+  const own = { name: "job", tmuxSocket: pipe };
+  const moved = { name: "job", tmuxSocket: usual, movedFrom: "job $0@1.2" };
+  const other = { name: "job", tmuxSocket: usual };
+  assert.deepEqual(notSaved([moved], saved), [], "a restore moved it: it is saved");
+  assert.deepEqual(notSaved([own, moved], saved), [moved], "back on its own server: the moved one is another");
+  assert.deepEqual(notSaved([own, other], saved), [other], "another server's session of that name");
+  assert.deepEqual(notSaved([own, moved], [{ name: "job" }]), [], "saved without a server: by name");
+  assert.deepEqual(notSaved([{ name: "a" }, { name: "b" }], [{ name: "a" }]), [{ name: "b" }], "cmux");
+}
+console.log("web page: offers the open workspaces that are not saved");
+
 // A task whose `wanted()` is false by its turn (a search a newer one replaced) never runs.
 {
   const inTurn2 = new Function(`${ser[0]}; return serializer();`)();

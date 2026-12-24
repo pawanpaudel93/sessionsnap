@@ -272,9 +272,10 @@ pub fn apply_plan(
                             tmux_name.as_ref().unwrap_or(name),
                             &existing(cwd),
                             tmux_socket.as_deref(),
+                            moved_from.as_deref(),
                             &launches,
                         )
-                        .and_then(|made| moved_from.iter().try_for_each(|was| terminal.mark_moved(&made, was))),
+                        .map(|_| ()),
                 ))
             }
             Action::AddTabs { workspace_ref, workspace_name, tabs, .. } => {

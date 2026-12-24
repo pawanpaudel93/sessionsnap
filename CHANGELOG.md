@@ -32,6 +32,7 @@ All notable changes to sessionsnap are listed here. The format follows
   and a restore no longer resumes it a second time. One on a server that runs but can't be read
   isn't resumed either; the plan names the server and has `"held": true`, and `open`, `save`, `recent` and `sessions` warn
   about it.
+- tmux: a restore opens `Main` again when only `main` is open: tmux has them as two sessions.
 - tmux: an agent that tmux runs directly (`tmux new-session 'claude …'`), with no shell, is found.
 - Web UI: saving, updating and starting an automatic snapshot show what was left out, as the CLI does.
 - The question before a restore shows control characters in a workspace's or tab's name as text.

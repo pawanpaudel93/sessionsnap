@@ -455,16 +455,20 @@ fn a_moved_session_gets_no_name_that_another_has() {
     env.run(&["save", "n", "-w", "job2"]).unwrap();
     assert_eq!(names(&env, "n"), ["job2", "work"], "only `job-2` is a number");
     let env = setup();
-    moved_job(&env, "Work");
-    env.run(&["save", "n", "-w", "Work"]).unwrap_or_else(|e| panic!("{e:#}"));
-    let of = names(&env, "n");
-    assert!(of.contains(&"work".to_string()) && of.len() == 2, "{of:?}");
+    moved_job(&env, "Work (2)");
+    env.fake.state.borrow_mut().workspaces[1].tmux_name = Some("Work".into());
+    env.run(&["save", "n", "-w", "Work (2)"]).unwrap();
+    assert_eq!(names(&env, "n"), ["job", "work"], "two of one name can't be told apart");
 }
 
 #[test]
 fn a_moved_session_is_in_the_snapshot_already() {
     let env = setup();
     moved_job(&env, "job");
+    // The web page tells by `movedFrom`: the name it was saved by, and its ID.
+    let open = env.run(&["open", "--json"]).unwrap().json;
+    assert_eq!(open["workspaces"][1]["movedFrom"], "job $1@17.60", "{open}");
+    assert!(open["workspaces"][0].get("movedFrom").is_none());
     let e = env.run(&["ws", "n", "--add-live", "job"]).unwrap_err();
     assert_eq!(sessionsnap::error::exit_of(&e), Exit::Refused);
     assert_eq!(names(&env, "n"), ["job", "work"]);
@@ -512,6 +516,15 @@ fn sessions_that_differ_in_letter_case_stay_two() {
     assert_eq!(colors(&env), [saved("main", None), saved("Main (2)", Some("red"))]);
     let plan = env.run(&["restore", "n", "--plan"]).unwrap().json;
     assert_eq!(plan["plan"]["actions"][0]["action"], "create-workspace", "{plan}");
+    // Both open again, on a new server.
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "Main", DEFAULT, None)]);
+    env.run(&["save", "n"]).unwrap();
+    env.run(&["ws", "n", "Main", "--color", "red"]).unwrap();
+    open_sessions(&env, &[("$0@30", "main", DEFAULT, None), ("$1@30", "Main (2)", DEFAULT, None)]);
+    env.fake.state.borrow_mut().workspaces[1].tmux_name = Some("Main".into());
+    env.run(&["save", "n", "-w", "main"]).unwrap();
+    assert_eq!(colors(&env), [saved("Main", Some("red")), saved("main (2)", None)]);
     // Closed, and another opened on the same server.
     let env = setup();
     open_sessions(&env, &[("$0@17", "Main", DEFAULT, None)]);

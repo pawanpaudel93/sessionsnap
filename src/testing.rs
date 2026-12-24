@@ -313,6 +313,7 @@ impl Terminal for FakeTerminal {
         name: &str,
         cwd: &str,
         tmux_socket: Option<&str>,
+        was: Option<&str>,
         tabs: &[LaunchTab],
     ) -> anyhow::Result<String> {
         self.log.borrow_mut().push(format!("create {name} {}", tabs.len()));
@@ -321,16 +322,10 @@ impl Terminal for FakeTerminal {
         let id = format!("NEW{}", state.workspaces.len());
         let mut ws = open_ws(&id, name, cwd, &[]);
         ws.tmux_socket = tmux_socket.map(str::to_string);
+        ws.was = was.map(str::to_string);
         ws.tabs = tabs.iter().map(open_tab).collect();
         state.workspaces.push(ws);
         Ok(format!("workspace:{id}"))
-    }
-
-    fn mark_moved(&self, workspace_ref: &str, was: &str) -> anyhow::Result<()> {
-        let mut state = self.state.borrow_mut();
-        let ws = state.workspaces.iter_mut().find(|w| w.reference.as_deref() == Some(workspace_ref));
-        ws.ok_or_else(|| anyhow::anyhow!("no workspace {workspace_ref}"))?.was = Some(was.into());
-        Ok(())
     }
 
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> anyhow::Result<()> {

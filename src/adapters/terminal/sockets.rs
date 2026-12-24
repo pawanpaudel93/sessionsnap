@@ -457,6 +457,18 @@ mod tests {
         assert!(prepare(text(&dir.join("link/s"))).is_err() && !dir.join("real/s").exists());
     }
 
+    /// Waits for that: a program another test starts may hold a closed socket for a moment.
+    fn no_one_answers(socket: &Path) {
+        let gone = (0..200).any(|_| {
+            let gone = answers(socket, |_| true) == At::Socket;
+            if !gone {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            gone
+        });
+        assert!(gone, "still answers");
+    }
+
     #[test]
     fn who_answers_is_told_from_no_one() {
         let (_dir, dir) = folder();
@@ -464,16 +476,8 @@ mod tests {
         let server = UnixListener::bind(&socket).unwrap();
         assert_eq!(check(text(&socket)), Ok(At::Server), "this process");
         drop(server);
-        // A program another test starts may hold it for a moment.
-        let mut at = check(text(&socket));
-        for _ in 0..200 {
-            if at == Ok(At::Socket) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            at = check(text(&socket));
-        }
-        assert_eq!(at, Ok(At::Socket));
+        no_one_answers(&socket);
+        assert_eq!(check(text(&socket)), Ok(At::Socket));
         assert_eq!(answers(&dir.join("none"), |_| true), At::Socket);
     }
 
@@ -490,6 +494,11 @@ mod tests {
         let server = UnixListener::bind(&socket).unwrap();
         assert_eq!(check(text(&socket)), Ok(At::Server), "one that runs is only asked");
         drop(server);
+        no_one_answers(&socket);
+        for refused in [check(text(&socket)).map(|_| ()), prepare(text(&socket))] {
+            assert!(refused.unwrap_err().contains("would delete"), "nor where one was killed");
+        }
+        assert_eq!(std::fs::read(&lock).unwrap(), b"[[package]]");
     }
 
     #[test]

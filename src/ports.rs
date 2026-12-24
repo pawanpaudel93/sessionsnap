@@ -103,7 +103,7 @@ pub struct OpenWorkspace {
     /// tmux: the session's name, when `name` was numbered (`Workspace::tmux_name`).
     pub tmux_name: Option<String>,
     /// tmux: the mark of the saved workspace it was opened for on another server than its own
-    /// (`Terminal::mark_moved`).
+    /// (`Terminal::create_workspace`).
     pub was: Option<String>,
     pub tabs: Vec<OpenTab>,
     /// tmux: its windows, in order, each with how many of `tabs` it holds and its layout. Empty
@@ -209,14 +209,17 @@ pub trait Terminal {
         Reopen::Anywhere
     }
     /// Creates a workspace with these tabs; returns its ref (e.g. "workspace:12"). `tmux_socket`:
-    /// the tmux server to create it on; None is the one plain `tmux` uses (cmux ignores it).
-    fn create_workspace(&self, name: &str, cwd: &str, tmux_socket: Option<&str>, tabs: &[LaunchTab]) -> Result<String>;
-    /// Records on the workspace `workspace_ref`, just created, that it is the saved one with the mark
-    /// `was` (`Workspace::mark`), whose own server can't be used: its name and server don't tell.
-    fn mark_moved(&self, workspace_ref: &str, was: &str) -> Result<()> {
-        let _ = (workspace_ref, was);
-        Ok(())
-    }
+    /// the tmux server to create it on; None is the one plain `tmux` uses (cmux ignores it). `was`:
+    /// the mark (`Workspace::mark`) of the saved one it is, when that one's own server can't be used:
+    /// its name and server don't tell. It is recorded before any tab is added, since one may fail.
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        was: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> Result<String>;
     /// Adds one tab to an open workspace.
     fn add_tab(&self, workspace_ref: &str, tab: &LaunchTab) -> Result<()>;
     /// Shows `url` in the terminal: points a browser already on its address (ignoring the `#` part)

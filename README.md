@@ -256,7 +256,8 @@ it connects to its whole environment, so sessionsnap never connects to one that 
 session is marked with the session option `@sessionsnap_was`, so later saves and restores know it;
 renamed in the snapshot before the next save, it counts as another. tmux tells `Main` and `main` apart, and
 so does sessionsnap: a session closed, restored on the same running server and then renamed in letter case
-only counts as another too. A server that runs but
+only counts as another too. When tmux has restarted and only `main` is open, `save -w main` takes it for a
+saved `Main` that was renamed: restore `Main` first, or save `main` to another snapshot. A server that runs but
 can't be read is named in a warning. What was saved from it stays in the snapshot and is not opened
 again: it may still be open there. So does what was saved from other servers when they can't be
 looked for. On Linux, a server in a container (or sandbox) that shares its socket with this machine is not read

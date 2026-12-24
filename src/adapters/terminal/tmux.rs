@@ -655,8 +655,18 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
         (self.sockets.resolve)(socket)
     }
 
-    fn create_workspace(&self, name: &str, cwd: &str, tmux_socket: Option<&str>, tabs: &[LaunchTab]) -> Result<String> {
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        was: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> Result<String> {
         tabs.iter().try_for_each(check_command)?;
+        if was.is_some_and(has_control) {
+            return Err(failure(Exit::Error, "the workspace's mark has control characters"));
+        }
         let on = tmux_socket.and_then(|s| self.on(s));
         if let Some(socket) = on {
             (self.sockets.prepare)(socket).map_err(|why| failure(Exit::Error, why))?;
@@ -677,6 +687,9 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
         // Option values are not formats, so these go as they are.
         self.tmux_ok(on, &["set-option", "-t", session, NAME_OPTION, &name])?;
         self.tmux_ok(on, &["set-option", "-t", session, AS_OPTION, &tmux_name])?;
+        if let Some(was) = was {
+            self.tmux_ok(on, &["set-option", "-t", session, WAS_OPTION, was])?;
+        }
         let mut window = first_window.to_string();
         // The pane the next split goes beside: a new window's only pane, then each split's own, so
         // the panes keep their saved order (the layout fills its places in that order).
@@ -702,15 +715,6 @@ impl<R: Runner, P: Processes> Terminal for Tmux<R, P> {
             self.arrange(on, &window, t);
         }
         Ok(reference(session, on.unwrap_or(&self.current_socket)))
-    }
-
-    fn mark_moved(&self, workspace_ref: &str, was: &str) -> Result<()> {
-        if has_control(was) {
-            return Err(failure(Exit::Error, "the workspace's mark has control characters"));
-        }
-        let (socket, session) = target(workspace_ref);
-        self.tmux_ok(socket.and_then(|s| self.on(s)), &["set-option", "-t", session, WAS_OPTION, was])?;
-        Ok(())
     }
 
     /// Into an open session each tab gets a window of its own: its saved neighbours may be
@@ -1126,7 +1130,7 @@ mod tests {
             tab("edit", true, Some(LAYOUT)),
             tab("logs", false, None),
         ];
-        t.create_workspace("w", "/w", None, &tabs).unwrap();
+        t.create_workspace("w", "/w", None, None, &tabs).unwrap();
         let calls = t.runner.calls.borrow();
         let at =
             |c: &[&str]| calls.iter().position(|x| x == &strings(c)).unwrap_or_else(|| panic!("{c:?} in {calls:?}"));
@@ -1153,7 +1157,7 @@ mod tests {
                     command: None,
                 },
             ];
-            t.create_workspace("w", "/w", None, &tabs).unwrap();
+            t.create_workspace("w", "/w", None, None, &tabs).unwrap();
         }
         // Only the spreading between splits; no saved layout reaches tmux.
         assert!(t.runner.calls.borrow().iter().filter(|c| c[0] == "select-layout").all(|c| c[3] == "tiled"));
@@ -1460,7 +1464,9 @@ mod tests {
         // Nor by a restore, or a tab added after the plan.
         assert!(matches!(t.reopen_on("/c2/s"), Reopen::Moved { .. }));
         let tab = LaunchTab { split: false, layout: None, title: "a".into(), cwd: "/w".into(), command: None };
-        assert!(t.create_workspace("w", "/w", Some("/c2/s"), &[]).is_err() && t.add_tab("$1@/c2/s", &tab).is_err());
+        assert!(
+            t.create_workspace("w", "/w", Some("/c2/s"), None, &[]).is_err() && t.add_tab("$1@/c2/s", &tab).is_err()
+        );
         assert!(t.add_tab("$1@/run/dead/s", &tab).is_err(), "no server to add to");
         assert!(!t.runner.calls.borrow().iter().any(|c| c[1].starts_with("/c") || c[1] == "/run/dead/s"));
     }
@@ -1615,7 +1621,7 @@ mod tests {
         let mut kept = |open: &str, whole: &str| {
             t.runner.panes = Some(line("$0", "a_b", open, "a", "%0", 100, "/w"));
             t.runner.calls.borrow_mut().clear();
-            t.create_workspace(whole, "/w", None, &[]).unwrap();
+            t.create_workspace(whole, "/w", None, None, &[]).unwrap();
             let calls = t.runner.calls.borrow();
             calls.iter().find(|c| c.contains(&NAME_OPTION.to_string()) && c[0] == "set-option").unwrap()[4].clone()
         };
@@ -1651,10 +1657,10 @@ mod tests {
     fn from_inside_another_server_the_default_one_is_named() {
         let mut t = two_servers();
         t.current_socket = PIPE.into();
-        t.create_workspace("w", "/w", Some(DEFAULT.1), &[]).unwrap();
+        t.create_workspace("w", "/w", Some(DEFAULT.1), None, &[]).unwrap();
         assert!(t.runner.calls.borrow().iter().all(|c| c[..2] == ["-S", DEFAULT.1]));
         t.runner.calls.borrow_mut().clear();
-        t.create_workspace("w", "/w", Some(PIPE), &[]).unwrap();
+        t.create_workspace("w", "/w", Some(PIPE), None, &[]).unwrap();
         assert!(t.runner.calls.borrow().iter().all(|c| c[0] != "-S"), "plain tmux is that server");
     }
 
@@ -1668,7 +1674,7 @@ mod tests {
             cwd: "/w".into(),
             command: Some("make".into()),
         };
-        let made = t.create_workspace("job", "/w", Some(PIPE), &[tab(false), tab(true), tab(false)]).unwrap();
+        let made = t.create_workspace("job", "/w", Some(PIPE), None, &[tab(false), tab(true), tab(false)]).unwrap();
         assert_eq!(made, "$7@/run/pipe/s.sock");
         t.add_tab(&made, &tab(false)).unwrap();
         let calls = t.runner.calls.borrow();
@@ -1681,7 +1687,7 @@ mod tests {
     fn a_hostile_socket_never_reaches_tmux() {
         let t = two_servers();
         for bad in ["", "-x", "rel/s", "/a\nb", "/a\u{1b}b", "/evil/s"] {
-            assert!(t.create_workspace("w", "/w", Some(bad), &[]).is_err(), "{bad:?}");
+            assert!(t.create_workspace("w", "/w", Some(bad), None, &[]).is_err(), "{bad:?}");
         }
         let tab = LaunchTab { split: false, layout: None, title: "a".into(), cwd: "/w".into(), command: None };
         assert!(t.add_tab("$1@rel", &tab).is_err() && t.add_tab("$1@/evil/s", &tab).is_err());
@@ -1721,7 +1727,7 @@ mod tests {
             },
             LaunchTab { split: false, layout: None, title: "shell".into(), cwd: "/w/b".into(), command: None },
         ];
-        assert_eq!(t.create_workspace("my.app", "/w", None, &tabs).unwrap(), "$7@/tmp/tmux-501/default");
+        assert_eq!(t.create_workspace("my.app", "/w", None, None, &tabs).unwrap(), "$7@/tmp/tmux-501/default");
         let calls = t.runner.calls.borrow();
         let new_session =
             ["new-session", "-d", "-P", "-F", "#{session_id} #{window_id}", "-s", "my_app", "-c", "/w/a", "-n", "fix"];
@@ -1739,10 +1745,15 @@ mod tests {
     #[test]
     fn a_moved_session_carries_its_mark() {
         let mut t = tmux(&[], FakeProcs::default());
-        t.mark_moved("$7@/tmp/tmux-501/default", "job $1@17.60").unwrap();
-        assert_eq!(t.runner.calls.borrow()[0], strings(&["set-option", "-t", "$7", WAS_OPTION, "job $1@17.60"]));
-        assert!(t.mark_moved("$7@/tmp/tmux-501/default", "$1\u{1f}x").is_err());
-        assert_eq!(t.runner.calls.borrow().len(), 1);
+        let tab =
+            LaunchTab { title: "x".into(), cwd: "/w".into(), command: Some("ls".into()), split: false, layout: None };
+        t.create_workspace("job", "/w", None, Some("job $1@17.60"), std::slice::from_ref(&tab)).unwrap();
+        let at = |what: &[&str]| t.runner.calls.borrow().iter().position(|c| c.starts_with(&strings(what)));
+        let mark = at(&["set-option", "-t", "$7", WAS_OPTION, "job $1@17.60"]);
+        assert!(mark.is_some() && mark < at(&["send-keys"]), "before a tab that may fail");
+        let calls = t.runner.calls.borrow().len();
+        assert!(t.create_workspace("job", "/w", None, Some("$1\u{1f}x"), &[]).is_err());
+        assert_eq!(t.runner.calls.borrow().len(), calls);
         let marked = line("$7", "job", "job", "a", "%0", 100, "/w")
             .replace(&format!("job{SEP}job{SEP}{SEP}"), &format!("job{SEP}job{SEP}job $1@17.60{SEP}"));
         t.runner.panes = Some([marked, line("$8", "x", "", "a", "%1", 101, "/w")].join("\n"));
@@ -1760,7 +1771,7 @@ mod tests {
             cwd: "/w/#(id)".into(),
             command: None,
         };
-        t.create_workspace("ws#(id)", "/w", None, std::slice::from_ref(&tab)).unwrap();
+        t.create_workspace("ws#(id)", "/w", None, None, std::slice::from_ref(&tab)).unwrap();
         t.add_tab("$7", &tab).unwrap();
         let calls = t.runner.calls.borrow();
         let new_session = &calls[1];
@@ -1780,7 +1791,7 @@ mod tests {
     fn a_taken_session_name_gets_a_number() {
         let mut t = tmux(&[], FakeProcs::default());
         t.runner.taken = vec!["my_app".into(), "my_app-2".into()];
-        t.create_workspace("my.app", "/w", None, &[]).unwrap();
+        t.create_workspace("my.app", "/w", None, None, &[]).unwrap();
         let calls = t.runner.calls.borrow();
         let new_session = calls.iter().find(|c| c[0] == "new-session").unwrap();
         assert!(new_session.windows(2).any(|w| w == ["-s", "my_app-3"]), "{new_session:?}");
@@ -1809,7 +1820,7 @@ mod tests {
             command: Some("claude\nrm -rf ~".into()),
         };
         assert!(t.add_tab("$1", &tab).is_err());
-        assert!(t.create_workspace("w", "/w", None, &[tab]).is_err());
+        assert!(t.create_workspace("w", "/w", None, None, &[tab]).is_err());
         assert!(t.runner.calls.borrow().is_empty());
     }
 

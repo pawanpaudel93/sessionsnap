@@ -288,6 +288,9 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
             if let Some(name) = &w.tmux_name {
                 row["tmuxName"] = json!(name);
             }
+            if let Some(was) = &w.was {
+                row["movedFrom"] = json!(was);
+            }
             row
         })
         .collect();
