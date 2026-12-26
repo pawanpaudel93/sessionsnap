@@ -927,18 +927,22 @@ function addTabRow(w) {
 }
 
 // Those of the workspaces `open` in the terminal that a snapshot with `workspaces` doesn't have.
-function notSaved(open, workspaces) {
+// `current`: the socket of the server plain `tmux` uses.
+function notSaved(open, workspaces, current) {
   const have = new Set(workspaces.map((w) => w.name));
   // tmux: a session is told by its server and its own name there, not the number it gets here.
   const session = (w) => JSON.stringify([w.tmuxSocket, w.tmuxName || w.name]);
   const sessions = new Set(workspaces.filter((w) => w.tmuxSocket).map(session));
-  // Saved without a server (0.2.1 or older): by its name.
-  const older = new Set(workspaces.filter((w) => !w.tmuxSocket).map((w) => w.name));
+  // Saved without a server (0.2.1 or older): by its name, on the server plain `tmux` uses, or on
+  // the one its ID tells.
+  const older = (w) => workspaces.some((s) => !s.tmuxSocket && [w.name, w.tmuxName].includes(s.name)
+    && (w.tmuxSocket === current || (s.cmuxWorkspaceId && w.id?.startsWith(`${s.cmuxWorkspaceId}.`)
+      && !open.some((o) => o.id === s.cmuxWorkspaceId))));
   // Moved to the default server by a restore: it carries the name and ID of the one saved here,
   // unless that one is open on its own server again.
   const now = new Set(open.map(session));
   const moved = new Set(workspaces.filter((w) => !now.has(session(w))).map((w) => `${w.name} ${w.cmuxWorkspaceId}`));
-  const has = (w) => moved.has(w.movedFrom) || older.has(w.name) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
+  const has = (w) => moved.has(w.movedFrom) || older(w) || (w.tmuxSocket ? sessions.has(session(w)) : have.has(w.name));
   return open.filter((w) => !has(w));
 }
 
@@ -953,9 +957,9 @@ function addWorkspace(name, workspaces) {
       const p = picker(`Filter workspaces open in ${TERMINAL}`, async (q, wanted) => {
         const r = await sessionsnap(["open"], undefined, wanted);
         if (!r) return null;
-        const found = notSaved(r.result.workspaces, workspaces)
+        const found = notSaved(r.result.workspaces, workspaces, r.result.currentTmuxSocket)
           .filter((w) => !q || w.name.toLowerCase().includes(q.toLowerCase()))
-          .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
+          .map((w) => ({ label: w.name, sub: `${plural(w.tabs.length, "tab")}${onServer(w)}`, pick: () => pushOp(said({ op: "ws-add-live", ws: w.name, id: w.id }, `Added workspace ${w.name} from ${TERMINAL}`)) }));
         // A tmux server that can't be read: what it has is missing here.
         return Object.assign(found, { notes: r.result.warnings });
       }, { immediate: true, emptyNote: `Every workspace open in ${TERMINAL} is already in this snapshot.` });

@@ -950,6 +950,29 @@ fn an_added_session_is_told_from_its_namesake_on_another_server() {
     assert_eq!(env.run(&["open"]).unwrap().json["workspaces"][1]["tmuxName"], "main");
 }
 
+/// The web page adds the session that was picked, or none: a name can be another's by then.
+#[test]
+fn a_picked_session_that_closed_is_not_swapped_for_its_namesake() {
+    let env = setup();
+    let [lab, pipe] = [("$1", "main (2)", "/w/lab/s", None), ("$2", "main (3)", PIPE, Some(A))];
+    let main = ("$0", "main", DEFAULT, None);
+    open_sessions(&env, &[main, lab, pipe]);
+    env.run(&["save", "work", "-w", "main"]).unwrap();
+    let open = env.run(&["open"]).unwrap().json;
+    assert_eq!(open["currentTmuxSocket"], DEFAULT, "{open}");
+    let picked = &open["workspaces"][1];
+    let ops = serde_json::json!([{"op": "ws-add-live", "ws": picked["name"], "id": picked["id"]}]).to_string();
+    let add = || env.run_with_input(&["edit", "work", "--batch", "-"], &ops);
+    open_sessions(&env, &[main, ("$2", "main (2)", PIPE, Some(A))]);
+    let e = add().unwrap_err();
+    assert_eq!(sessionsnap::error::exit_of(&e), Exit::NotFound, "{e}");
+    assert_eq!(names(&env, "work"), ["main"]);
+    open_sessions(&env, &[main, ("$2", "main (2)", PIPE, Some(A)), ("$1", "main (3)", "/w/lab/s", None)]);
+    add().unwrap();
+    let v = env.run(&["show", "work"]).unwrap().json;
+    assert_eq!(v["version"]["workspaces"][1]["tmuxSocket"], "/w/lab/s", "{v}");
+}
+
 #[test]
 fn the_first_save_of_a_schedule_says_what_it_left_out() {
     use sessionsnap::ports::OpenWarning;

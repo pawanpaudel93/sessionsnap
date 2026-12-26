@@ -21,6 +21,8 @@ All notable changes to sessionsnap are listed here. The format follows
 - tmux: when which agents run can't be seen (`ps` fails, or sessionsnap runs in a container and tmux
   outside it), a save keeps those already saved, and a restore doesn't add them again.
 - `SESSIONSNAP_TMUX_SERVERS=current` reads only the server plain `tmux` uses, as before.
+- `open --json` gives each workspace's `id`, which the `ws-add-live` edit takes: it adds that workspace,
+  or nothing if it has closed. The web UI uses it.
 
 ### Changed
 

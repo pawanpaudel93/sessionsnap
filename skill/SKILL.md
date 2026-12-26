@@ -88,9 +88,10 @@ container isn't read from outside it (only plain `tmux`'s is, without its agents
 
 Tabs are `<workspace>#<position>` (1-based) or `<workspace>:"<part of the title>"`.
 Edit ops: `ws-rename {ws,to}`, `ws-color {ws,color}`, `ws-index {ws,index}`, `ws-remove {ws}`,
-`ws-add-live {ws}`, `ws-from {from,ws}`, `tab-remove {tab}`, `tab-rename {tab,to}`,
+`ws-add-live {ws,id?}`, `ws-from {from,ws}`, `tab-remove {tab}`, `tab-rename {tab,to}`,
 `tab-index {tab,index}`, `tab-move {tab,to}`, `tab-add-session {ws,sessionId,agent?,title?}`,
 `tab-add-terminal {ws,cwd,command?,title?}`, `tab-set-cwd {tab,cwd}`, `tab-set-session {tab,sessionId,agent?}`.
+The `id` of a workspace in `open --json` makes `ws-add-live` add that one, or nothing if it has closed.
 Without `agent`, a session ID is looked up in the Claude Code, Codex and Pi histories; pass `agent`
 (a kind from `sessionsnap agents`) when it is in both, or for other agents.
 

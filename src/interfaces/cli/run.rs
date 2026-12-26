@@ -281,7 +281,7 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
                     json!({"title": t.title, "cwd": t.cwd, "agent": agent, "sessionId": id})
                 })
                 .collect();
-            let mut row = json!({"name": w.name, "cwd": w.cwd, "tabs": tabs});
+            let mut row = json!({"id": w.id, "name": w.name, "cwd": w.cwd, "tabs": tabs});
             if let Some(socket) = &w.tmux_socket {
                 row["tmuxSocket"] = json!(socket);
             }
@@ -299,6 +299,10 @@ fn open_now(ctx: &Ctx) -> Result<Outcome> {
     };
     let mut text: Vec<String> = open.workspaces.iter().map(line).collect();
     let mut out = json!({"live": open.live, "workspaces": rows});
+    // The server of a workspace saved without one (0.2.1 or older).
+    if let Some(current) = &open.servers.current {
+        out["currentTmuxSocket"] = json!(current);
+    }
     // What is missing here; a workspace's own warnings are about saving it.
     let unread = open.not_read();
     if !unread.is_empty() {
@@ -577,7 +581,7 @@ fn edit_snapshot(
 fn ws_ops(a: &WsArgs) -> Result<Vec<Op>> {
     let mut ops = vec![];
     if let Some(live) = &a.add_live {
-        ops.push(Op::WsAddLive { ws: live.clone() });
+        ops.push(Op::WsAddLive { ws: live.clone(), id: None });
     }
     if let Some(from) = &a.from {
         let (src, ws) =

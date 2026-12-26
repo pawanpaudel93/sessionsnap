@@ -65,7 +65,7 @@ assert.deepEqual(listable([]), { shown: [], hidden: 0 });
 console.log("web page list: leaves out names starting with --");
 
 // `notSaved` in app.js: the open workspaces that "Add workspace" offers.
-const nts = src.match(/^function notSaved\(open, workspaces\) \{\n[\s\S]*?\n\}\n/m);
+const nts = src.match(/^function notSaved\(open, workspaces, current\) \{\n[\s\S]*?\n\}\n/m);
 assert.ok(nts, "app.js has no top-level function notSaved");
 {
   const notSaved = new Function(`${nts[0]}; return notSaved;`)();
@@ -77,7 +77,13 @@ assert.ok(nts, "app.js has no top-level function notSaved");
   assert.deepEqual(notSaved([moved], saved), [], "a restore moved it: it is saved");
   assert.deepEqual(notSaved([own, moved], saved), [moved], "back on its own server: the moved one is another");
   assert.deepEqual(notSaved([own, other], saved), [other], "another server's session of that name");
-  assert.deepEqual(notSaved([own, moved], [{ name: "job" }]), [], "saved without a server: by name");
+  assert.deepEqual(notSaved([own, other], [{ name: "job" }], usual), [own], "saved without a server: it is on the usual one");
+  const old = [{ name: "job", cmuxWorkspaceId: "$0@1" }];
+  const inside = { name: "job (2)", tmuxName: "job", tmuxSocket: pipe, id: "$0@1.2" };
+  assert.deepEqual(notSaved([inside, { ...inside, id: "$0@12.2" }], old, usual), [{ ...inside, id: "$0@12.2" }],
+    "saved by 0.2.1 from inside another server: its ID tells");
+  const own1 = { name: "job", tmuxSocket: usual, id: "$0@1" };
+  assert.deepEqual(notSaved([own1, inside], old, usual), [inside], "the one that 0.2.1 saved is open: this is another");
   assert.deepEqual(notSaved([{ name: "a" }, { name: "b" }], [{ name: "a" }]), [{ name: "b" }], "cmux");
 }
 console.log("web page: offers the open workspaces that are not saved");
