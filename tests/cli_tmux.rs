@@ -577,6 +577,15 @@ fn a_version_edited_by_an_older_sessionsnap_finds_its_session() {
     }
     let o = env.run(&["restore", "work", "--plan"]).unwrap();
     assert_eq!(o.exit, Exit::NothingToDo, "{}", o.text);
+    // A save finds it too, also when the number is gone from what is open.
+    env.run(&["ws", "work", "main (2)", "--color", "#ff0000"]).unwrap();
+    open_sessions(&env, &[("$0@17.60", "main", PIPE, None)]);
+    env.run(&["save", "work", "-w", "main"]).unwrap();
+    assert_eq!(names(&env, "work"), ["main", "main (2)"]);
+    let v = env.run(&["show", "work"]).unwrap().json;
+    let w = &v["version"]["workspaces"][1];
+    assert_eq!((&w["tmuxSocket"], &w["color"]), (&PIPE.into(), &"#ff0000".into()), "{w}");
+    assert_eq!(v["version"]["workspaces"][0]["cmuxWorkspaceId"], "$0@17", "the default one's stays: {v}");
 }
 
 /// A version 0.2.1 saved, on the server plain `tmux` used: no socket, and an ID without the server's
@@ -663,6 +672,7 @@ fn as_saved_by_0_2_1(env: &common::Env, snapshot: &str) {
             let id = w["cmuxWorkspaceId"].as_str().unwrap().split('.').next().unwrap().to_string();
             w["cmuxWorkspaceId"] = id.into();
             w.as_object_mut().unwrap().remove("tmuxSocket").unwrap();
+            w.as_object_mut().unwrap().remove("tmuxName");
         }
         std::fs::write(&path, v.to_string()).unwrap();
     }
@@ -692,6 +702,56 @@ fn a_scheduled_save_tells_servers_started_together_apart() {
     open_sessions(&env, &[("$0@17.60", "job", PIPE, None)]);
     env.run(&["schedule", "run", "work"]).unwrap();
     assert_eq!(names(&env, "work"), ["main", "job"]);
+}
+
+/// Both servers started in one second, and each has a first session called `main`.
+#[test]
+fn a_session_0_2_1_saved_is_not_its_twin_on_another_server() {
+    let env = setup();
+    let default = ("$0@17", "main", DEFAULT, Some(A));
+    open_sessions(&env, &[default]);
+    env.run(&["save", "work"]).unwrap();
+    as_saved_by_0_2_1(&env, "work");
+    let started = || env.fake.state.borrow_mut().servers.starts = vec![(DEFAULT.into(), 17), (PIPE.into(), 17)];
+    open_sessions(&env, &[("$1@17", "other", DEFAULT, None), ("$0@17.60", "main", PIPE, None)]);
+    started();
+    let plan = env.run(&["restore", "work", "--plan"]).unwrap().json;
+    assert_eq!(plan["plan"]["actions"][0]["action"], "create-workspace", "{plan}");
+    open_sessions(&env, &[default, ("$0@17.60", "main (2)", PIPE, None)]);
+    started();
+    env.run(&["save", "work", "-w", "main (2)"]).unwrap();
+    assert_eq!(names(&env, "work"), ["main", "main (2)"]);
+    let v = env.run(&["show", "work"]).unwrap().json;
+    assert_eq!(v["version"]["workspaces"][0]["tabs"][0]["sessionId"], A, "{v}");
+    assert_eq!(env.run(&["save", "work"]).unwrap().exit, Exit::NothingToDo);
+}
+
+/// Closed and opened again on the same server, it is the one 0.2.1 saved, in any letter case.
+#[test]
+fn a_session_0_2_1_saved_and_opened_again_is_the_same_one() {
+    let env = setup();
+    open_sessions(&env, &[("$0@17", "Main", DEFAULT, None), ("$1@17", "main (2)", DEFAULT, None)]);
+    env.run(&["save", "work"]).unwrap();
+    as_saved_by_0_2_1(&env, "work");
+    env.run(&["ws", "work", "main (2)", "--color", "red"]).unwrap();
+    env.run(&["save", "one", "--from", "work"]).unwrap();
+    let started = || env.fake.state.borrow_mut().servers.starts = vec![(DEFAULT.into(), 17)];
+    open_sessions(&env, &[("$0@17", "Main", DEFAULT, None), ("$2@17", "main (2)", DEFAULT, None)]);
+    started();
+    env.run(&["save", "work", "-w", "main (2)"]).unwrap();
+    env.run(&["save", "one"]).unwrap();
+    for name in ["work", "one"] {
+        assert_eq!(names(&env, name), ["Main", "main (2)"]);
+        let v = env.run(&["show", name]).unwrap().json;
+        assert_eq!(v["version"]["workspaces"][1]["color"], "red", "{name}: {v}");
+    }
+    open_sessions(&env, &[("$3@17", "job", DEFAULT, None)]);
+    env.run(&["save", "case"]).unwrap();
+    as_saved_by_0_2_1(&env, "case");
+    open_sessions(&env, &[("$4@17", "Job", DEFAULT, None)]);
+    started();
+    env.run(&["save", "case", "-w", "Job"]).unwrap();
+    assert_eq!(names(&env, "case"), ["Job"]);
 }
 
 #[test]

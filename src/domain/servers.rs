@@ -17,14 +17,24 @@ impl Servers {
             None => id.and(self.current.as_ref())?,
         };
         // The server that was read there is the one the ID names, and no longer has it.
-        let closed = |id: &str| {
-            let start = id.split_once('@').and_then(|(_, start)| start.parse::<u64>().ok());
-            start.is_some_and(|start| self.starts.iter().any(|(s, at)| s == socket && *at == start))
-        };
+        let closed = |id: &str| self.is_run_of(socket, id);
         if id.is_some_and(|id| !closed(id) && self.unread.iter().any(|u| u.had(id, socket))) {
             return Some(UNREADABLE);
         }
         self.not_read_at(socket)
+    }
+
+    /// The server that was read at `socket` started when `id`, saved without a process, says.
+    fn is_run_of(&self, socket: &str, id: &str) -> bool {
+        let start = id.split_once('@').and_then(|(_, start)| start.parse::<u64>().ok());
+        start.is_some_and(|start| self.starts.iter().any(|(s, at)| s == socket && *at == start))
+    }
+
+    /// `w`, saved without its server (0.2.1 or older), is one of the current server's, which still
+    /// runs. Another that started in the same second numbers its sessions alike.
+    pub fn is_currents(&self, w: &Workspace) -> bool {
+        let of_current = |id: &str| self.current.as_deref().is_some_and(|current| self.is_run_of(current, id));
+        w.tmux_socket.is_none() && w.cmux_workspace_id.as_deref().is_some_and(of_current)
     }
 
     /// Why the server at `socket`, if one runs, was not read.

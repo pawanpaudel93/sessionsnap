@@ -125,19 +125,20 @@ pub fn seen(open: &OpenState, agents: &dyn AgentCatalog, captured: &[Workspace])
 /// session's own name decides, as tmux tells `Main` and `main` apart; one saved without its server
 /// may have been numbered for that ("main (2)"), and is found by that name first.
 pub fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) -> Option<usize> {
-    let find = |is: &dyn Fn(&Workspace) -> bool| {
-        let id = captured.cmux_workspace_id.as_deref();
-        // By its ID too: 0.2.1 may have saved it from inside a server that isn't the current one now.
-        saved.iter().position(|s| (s.on_server_of(captured, current) || s.is_same_id(id)) && is(s))
-    };
+    let id = captured.cmux_workspace_id.as_deref();
     let session = captured.session_name();
-    find(&|s| s.name == captured.name && (s.tmux_socket.is_none() || s.session_name() == session))
-        .or_else(|| find(&|s| s.session_name() == session))
-        .or_else(|| {
+    let among = |there: &dyn Fn(&Workspace) -> bool| {
+        let find = |is: &dyn Fn(&Workspace) -> bool| saved.iter().position(|s| there(s) && is(s));
+        find(&|s| s.name == captured.name && (s.tmux_socket.is_none() || s.session_name() == session))
+            .or_else(|| find(&|s| s.session_name() == session))
             // Renamed in letter case only: tmux tells it by its ID.
-            let id = captured.cmux_workspace_id.as_deref();
-            find(&|s| (s.tmux_socket.is_none() || s.is_same_id(id)) && s.session_name().eq_ignore_ascii_case(session))
-        })
+            .or_else(|| {
+                let known = |s: &Workspace| s.tmux_socket.is_none() || s.is_same_id(id);
+                find(&|s| known(s) && s.session_name().eq_ignore_ascii_case(session))
+            })
+    };
+    // By its ID too: 0.2.1 may have saved it from inside a server that isn't the current one now.
+    among(&|s| s.on_server_of(captured, current)).or_else(|| among(&|s| s.is_same_id(id)))
 }
 
 /// Before `captured` is saved over `saved`: points those of `saved` that it has under another server,
@@ -145,6 +146,20 @@ pub fn same(saved: &[Workspace], captured: &Workspace, current: Option<&str>) ->
 pub fn follow(saved: &mut [Workspace], open: &OpenState, captured: &[Workspace]) {
     let is_captured = |w: &OpenWorkspace| captured.iter().any(|c| c.cmux_workspace_id.as_ref() == Some(&w.id));
     for i in 0..saved.len() {
+        let s = &mut saved[i];
+        // Saved, or edited, by 0.2.1 or older: its ID can tell the server they left out.
+        if s.tmux_socket.is_none() {
+            let now = open.workspaces.iter().find(|w| s.cmux_workspace_id.as_ref() == Some(&w.id));
+            // Closed: only when it could be taken for another server's.
+            let twin = open.workspaces.iter().any(|w| s.is_same_id(Some(&w.id)));
+            let current = open.servers.current.as_ref().filter(|_| twin && open.servers.is_currents(s));
+            if let Some(socket) = now.and_then(|w| w.tmux_socket.as_ref()).or(current) {
+                s.tmux_socket = Some(socket.clone());
+                let session = now.map(|w| w.tmux_name.as_ref().unwrap_or(&w.name));
+                let numbered = |n: &&String| s.name.strip_prefix(n.as_str()).is_some_and(|n| n.starts_with(" ("));
+                s.tmux_name = session.filter(numbered).cloned();
+            }
+        }
         let s = &saved[i];
         // Its own server runs, and can't be read: it is still open there.
         if open.servers.may_hold(s).is_some() {

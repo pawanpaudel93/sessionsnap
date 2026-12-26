@@ -379,7 +379,8 @@ fn match_workspace<'a>(ws: &Workspace, open: &'a OpenState, moved: bool) -> Opti
         let here = w.tmux_socket.as_ref() == server;
         // An ID with the server's process is one server's: 0.2.1 drops the rest when it edits a version.
         let exact = ws.cmux_workspace_id.as_ref() == Some(&w.id) && w.id.contains('.');
-        ws.is_same_id(Some(&w.id)) && (here || exact || name(w) == ws.session_name())
+        let namesake = name(w) == ws.session_name() && !open.servers.is_currents(ws);
+        ws.is_same_id(Some(&w.id)) && (here || exact || namesake)
     });
     if let Some(w) = by_id.or_else(|| open.moved(ws).filter(|w| w.reference.is_some())) {
         return Some(w);
