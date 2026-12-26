@@ -87,13 +87,14 @@ fn drop_children(servers: &mut Vec<Server>, tmux: &[(u32, u32)]) {
 }
 
 /// `name`, a process's, is tmux's: `tmux`, or a path to it (macOS), or `tmux: server` (Linux), or a
-/// build kept beside it (`tmux-3.5a`, `tmux3.5a: server`). Clients are too, but listen on nothing.
+/// build kept beside it (`tmux-3.5a`, `tmux3.5a: server`). Linux names a client too (`tmux: client`):
+/// it is not a server, even if it holds a listening socket of the program that started it.
 fn is_tmux(name: &str) -> bool {
     // A leading `-`: started as a login shell (a terminal's own command).
     let name = name.rsplit('/').next().unwrap_or(name).trim_start_matches('-');
     name.strip_prefix("tmux").is_some_and(|rest| {
         let version = rest.strip_prefix('-').unwrap_or(rest).starts_with(|c: char| c.is_ascii_digit());
-        rest.is_empty() || rest.starts_with(':') || version
+        (rest.is_empty() || rest.starts_with(':') || version) && !rest.contains(": c")
     })
 }
 
@@ -110,7 +111,8 @@ fn tmux_processes<R: Runner>(_runner: &R, uid: u32) -> Result<Vec<(u32, u32)>> {
 /// The tmux processes of user `uid` and their parents, from `ps`.
 #[cfg(not(target_os = "linux"))]
 fn tmux_processes<R: Runner>(runner: &R, uid: u32) -> Result<Vec<(u32, u32)>> {
-    let args = ["-A", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "comm="];
+    // `-ww`: macOS's cuts a long path to tmux (Nix's, say) at 80 columns otherwise.
+    let args = ["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "comm="];
     let args: Vec<String> = args.map(String::from).to_vec();
     let out = runner.run_timeout("ps", &args, Duration::from_secs(15))?;
     if !out.success {
@@ -201,7 +203,7 @@ fn listening_as(
     for &pid in pids {
         let fds = match files(pid) {
             Ok(fds) => fds,
-            // A server (a client's name is `tmux: client`) that isn't in a container.
+            // A server that isn't in a container.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 let here = status(std::process::id()).map(|s| s.depth);
                 if status(pid).is_some_and(|s| s.name.contains(": s") && Some(s.depth) == here) {
@@ -512,7 +514,8 @@ mod tests {
     fn finds_this_users_tmux_processes() {
         let ps = "  10  1 501 tmux\n 11 1 501 tmux: server\n 12 1 501 /opt/home brew/bin/tmux\n 13 1 0 tmux\n\
                   14 1 501 tmuxinator\n 15 1 501 -zsh\n bad\n 16 9 501 -tmux\n\
-                  17 1 501 tmux-3.5a: serv\n 18 1 501 /opt/tmux3.4\n 19 1 501 tmux-mem-cpu\n";
+                  17 1 501 tmux-3.5a: serv\n 18 1 501 /opt/tmux3.4\n 19 1 501 tmux-mem-cpu\n\
+                  20 1 501 tmux: client\n 21 1 501 tmux-3.5a: clie\n";
         assert_eq!(parse_tmux(ps, 501), [(10, 1), (11, 1), (12, 1), (16, 9), (17, 1), (18, 1)]);
     }
 

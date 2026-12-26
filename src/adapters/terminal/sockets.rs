@@ -112,7 +112,7 @@ fn check_as(socket: &str, me: u32) -> Result<At, String> {
         Ok(m) => {
             usable(m.file_type().is_socket(), m.uid(), me).map_err(|e| format!("{resolved} {e}"))?;
             match answers(path, outside_containers) {
-                At::Socket => free_lock(&resolved).map(|()| At::Socket),
+                At::Socket => can_write(folder).and_then(|()| free_lock(&resolved)).map(|()| At::Socket),
                 at => Ok(at),
             }
         }
@@ -435,6 +435,23 @@ mod tests {
         std::fs::remove_dir_all(own.parent().unwrap()).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(check(text(&own)).unwrap_err().contains("another user can change"));
+    }
+
+    /// tmux makes a lock beside the socket, also where a stopped server left its socket.
+    #[test]
+    fn no_server_is_started_in_a_folder_that_cannot_be_written_to() {
+        let (_dir, dir) = folder();
+        let socket = dir.join("s");
+        let server = UnixListener::bind(&socket).unwrap();
+        mode(&dir, 0o555);
+        // Root can write anywhere.
+        if !writable(&dir) {
+            assert_eq!(check(text(&socket)), Ok(At::Server), "one that runs is only asked");
+            drop(server);
+            no_one_answers(&socket);
+            assert!(check(text(&socket)).unwrap_err().contains("no tmux server can start in"));
+        }
+        mode(&dir, 0o755);
     }
 
     #[test]

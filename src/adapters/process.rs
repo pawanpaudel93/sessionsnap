@@ -114,11 +114,11 @@ fn run_within(mut command: Command, args: &[String], timeout: Duration) -> Resul
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut text = String::new();
+            let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
+                let _ = pipe.read_to_end(&mut bytes);
             }
-            let _ = send.send(text);
+            let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
         });
         receive
     };
@@ -202,5 +202,14 @@ mod tests {
             .run_timeout("/bin/sh", &["-c".into(), "echo hi; echo err >&2".into()], Duration::from_secs(5))
             .unwrap();
         assert_eq!((out.success, out.stdout.as_str(), out.stderr.as_str()), (true, "hi\n", "err\n"));
+    }
+
+    /// A folder's name is any bytes: one that isn't UTF-8 must not empty all of the output.
+    #[test]
+    fn output_that_is_not_utf8_is_kept() {
+        let out = ProcessRunner
+            .run_timeout("/bin/sh", &["-c".into(), "printf 'a\\nb\\351\\nc\\n'".into()], Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(out.stdout, "a\nb\u{fffd}\nc\n");
     }
 }
