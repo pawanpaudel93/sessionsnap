@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
+use crate::domain::model::{SessionRef, canonical_id};
 use crate::ports::{AgentCatalog, AgentRef, OpenState, OpenWarning, SessionInfo, TabProcess};
 
 /// Launchers whose first argument is the agent's script (`node …/codex`).
@@ -36,7 +37,11 @@ pub fn identify(open: &mut OpenState, agents: &dyn AgentCatalog, now: SystemTime
             }
         }
     }
-    let taken: HashSet<String> = found.values().filter_map(|f| f.session.clone()).collect();
+    let elsewhere: Vec<Found> = open.servers.processes.iter().filter_map(|p| agent_of(p, agents)).collect();
+    let in_args = |f: &Found| f.session.clone();
+    let taken: HashSet<String> = found.values().chain(&elsewhere).filter_map(in_args).collect();
+    let sessions = elsewhere.iter().filter_map(|f| Some(SessionRef::new(f.kind, canonical_id(f.session.as_ref()?))));
+    open.servers.sessions = sessions.collect();
     // Each agent's history is read once per save, back to its earliest start among the tabs.
     let mut earliest: HashMap<&'static str, SystemTime> = HashMap::new();
     for f in found.values() {
@@ -203,6 +208,7 @@ mod tests {
 
     fn state(tabs: Vec<OpenTab>) -> OpenState {
         OpenState {
+            servers: Default::default(),
             live: true,
             workspaces: vec![OpenWorkspace {
                 windows: vec![],
@@ -212,6 +218,9 @@ mod tests {
                 cwd: "/w".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
+                was: None,
                 tabs,
             }],
             ..Default::default()
@@ -309,6 +318,16 @@ mod tests {
             messages(&open),
             ["Claude Code runs in /x, but its session was not found; saved as plain tabs: w › b"]
         );
+    }
+
+    #[test]
+    fn a_session_running_on_a_server_that_was_not_read_is_not_taken_twice() {
+        let mut open = state(vec![tab("a", "/w", &[(5, &["claude"])])]);
+        let there = tab("x", "/w", &[(5, &["claude", "--resume", A])]).processes;
+        open.servers.processes = there;
+        identify(&mut open, &agents(vec![history(&[(A, "/w", 2)])]), now());
+        assert_eq!(agent(&open, 0), None, "it is the other's");
+        assert_eq!(open.servers.sessions, [SessionRef::new("claude", A)].into());
     }
 
     #[test]

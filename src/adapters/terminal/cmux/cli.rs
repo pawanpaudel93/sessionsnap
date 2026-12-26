@@ -127,6 +127,7 @@ impl<R: Runner> Terminal for CmuxCli<R> {
                 )
             })?;
             return Ok(OpenState {
+                servers: Default::default(),
                 live: false,
                 state_version: Some(version),
                 workspaces: tree::from_file(&file),
@@ -150,10 +151,17 @@ impl<R: Runner> Terminal for CmuxCli<R> {
         if let Some(warning) = warning {
             eprintln!("sessionsnap: {warning}");
         }
-        Ok(OpenState { live: true, state_version: Some(version), workspaces, warnings: vec![] })
+        Ok(OpenState { live: true, state_version: Some(version), workspaces, ..Default::default() })
     }
 
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[LaunchTab]) -> Result<String> {
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        _tmux_socket: Option<&str>,
+        _was: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> Result<String> {
         for t in tabs {
             check_command(t, false)?;
         }
@@ -646,7 +654,7 @@ mod tests {
             launch("fix login", "/w/alpha/sub", Some(&format!("claude --resume {A}"))),
             launch("zsh", "/w/alpha", None),
         ];
-        assert_eq!(b.create_workspace("Alpha", "/w/alpha", &tabs).unwrap(), "workspace:12");
+        assert_eq!(b.create_workspace("Alpha", "/w/alpha", None, None, &tabs).unwrap(), "workspace:12");
         let calls = b.runner.calls.borrow();
         let call = calls.last().unwrap();
         assert_eq!(&call[1..6], ["new-workspace", "--name", "Alpha", "--cwd", "/w/alpha"]);
@@ -684,7 +692,7 @@ mod tests {
         let b = backend(true);
         for bad in ["codex resume x '\u{3}touch /tmp/pwned\r'", "make\nrm -rf ~", "a\u{1b}[2J", "x\u{7f}"] {
             assert!(b.add_tab("workspace:1", &launch("t", "/w", Some(bad))).is_err(), "{bad:?}");
-            assert!(b.create_workspace("W", "/w", &[launch("t", "/w", Some(bad))]).is_err(), "{bad:?}");
+            assert!(b.create_workspace("W", "/w", None, None, &[launch("t", "/w", Some(bad))]).is_err(), "{bad:?}");
         }
         // `cmux send` would turn \n into Enter, so a backslash is never typed.
         let err = b.add_tab("workspace:1", &launch("t", "/w", Some(r"codex resume x -c 'k=a\nb'"))).unwrap_err();
@@ -699,7 +707,7 @@ mod tests {
         assert!(!cmd.contains('\\'), "{cmd}");
         assert!(b.add_tab("workspace:1", &launch("t", "/w", Some(&cmd))).is_ok());
         // The layout JSON carries the command as a JSON value, not typed by `cmux send`.
-        assert!(b.create_workspace("W", "/w", &[launch("t", "/w", Some(r"echo 'a\b'"))]).is_ok());
+        assert!(b.create_workspace("W", "/w", None, None, &[launch("t", "/w", Some(r"echo 'a\b'"))]).is_ok());
     }
 
     #[test]

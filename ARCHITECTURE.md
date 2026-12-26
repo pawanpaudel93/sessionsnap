@@ -12,11 +12,12 @@ app/          use cases         save, restore, apply, edit, sessions, recent, ag
                                 install, update, uninstall
      │
 domain/       pure logic        model (snapshot format), capture, flags, diff, edit ops, restore plans,
-                                running (the agent in a tab's processes), terminal (which terminal)
+                                running (the agent in a tab's processes), terminal (which terminal),
+                                servers (which tmux servers were read)
      │  depends only on
 ports.rs      interfaces        Terminal, SessionHistory, AgentCatalog, Snapshots, Releases, Scheduler
      ▲  implemented by
-adapters/     the outside       terminal/{cmux,tmux,procs}, agents/{registry,claude,codex,pi}, store/fs,
+adapters/     the outside       terminal/{cmux,tmux,procs,sockets}, agents/{registry,claude,codex,pi}, store/fs,
                                 releases, scheduler/{launchd,systemd}, process (runs programs)
 ```
 
@@ -42,6 +43,14 @@ The web UI speaks the CLI's command protocol on purpose (`POST /api/run` runs an
   can't name a tab's agent (tmux) reports the processes under the tab's shell instead
   (`OpenTab::processes`, exact arguments from `adapters/terminal/procs`), and `domain::running` finds
   the agent and its session in them through `AgentCatalog`, so terminals still never see agents.
+  tmux runs one server per socket: `procs` finds the sockets of all of them, `sockets` checks that one
+  is safe to connect to (every path from the process table or a snapshot goes through it), and a
+  workspace carries its server's as `tmux_socket`. `Terminal::reopen_on` says where a saved one goes now.
+  `read_open_state_at` also asks the servers of saved workspaces that the search may miss. A server that
+  runs but wasn't read is in `OpenState::servers`, and `domain/servers.rs` decides which saved
+  workspaces may still be open on it: restore leaves those closed, save keeps them. When a server is read
+  but what runs in it can't be seen (`Servers::unseen`), save keeps the agents saved before and restore
+  adds none.
 - **`SessionHistory`**: one agent's session history: `find`, `title_for`, `scan` (recent sessions).
   Each adapter decides which of its sessions are *recoverable* (interactive, not scripted). An agent
   that hides its launch flags from the terminal (Pi renames its process) keeps its own record of
@@ -68,7 +77,10 @@ left out when one could not be kept, so it restores as a plain shell; `leftOutUn
 `leftOut` that only says the session's flags are undecided, which a live reading decides). A version records the
 terminal it was captured from (`source.terminal`, when not cmux), for information only; any terminal
 adapter can restore it. A workspace records `pinned` (cmux's `isPinned`), which restore does not
-reapply.
+reapply. One from tmux records its server's socket (`tmuxSocket`), where restore creates it, and its
+session's name when that isn't the workspace's (`tmuxName`). Without a socket (0.2.1 and older) it
+belongs to the server plain `tmux` uses; an import drops both, since they name a server of another
+machine.
 
 Snapshots are user-editable files whose contents end up as commands in a shell. Every value that
 reaches a command is validated (no control characters; session IDs checked per agent) and every

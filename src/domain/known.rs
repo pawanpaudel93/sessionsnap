@@ -374,6 +374,8 @@ mod tests {
             cwd: "/w".into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: None,
             tabs,
         }]
@@ -612,6 +614,7 @@ mod tests {
         let mut known = KnownSessions::default();
         known.record_live(&ws(vec![with(&["--model", "opus"], None)]), T1);
         let mut open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: None,

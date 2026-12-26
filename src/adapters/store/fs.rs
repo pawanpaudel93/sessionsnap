@@ -632,6 +632,8 @@ mod tests {
             cwd: "/w".into(),
             git_branch: None,
             pinned: false,
+            tmux_socket: None,
+            tmux_name: None,
             cmux_workspace_id: None,
             tabs: vec![Tab::Terminal { title: "sh".into(), cwd: "/w".into(), command: None }],
         }

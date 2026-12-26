@@ -5,4 +5,5 @@
 
 pub mod cmux;
 pub mod procs;
+pub mod sockets;
 pub mod tmux;

@@ -87,10 +87,14 @@ struct Detected {
     chosen: std::cell::OnceCell<TerminalKind>,
 }
 
+/// Outside both terminals, whether tmux sessions on a socket of their own pick tmux. Not on macOS,
+/// where that is more likely cmux not started yet: it is opened for a restore.
+const ANY_SERVER: bool = !cfg!(target_os = "macos");
+
 impl Detected {
     fn get(&self) -> &dyn Terminal {
         let kind = *self.chosen.get_or_init(|| {
-            terminal_for(self.asked, self.inside, || self.cmux.is_running(), || self.tmux.has_sessions())
+            terminal_for(self.asked, self.inside, || self.cmux.is_running(), || self.tmux.has_sessions(ANY_SERVER))
         });
         match kind {
             TerminalKind::Cmux => &self.cmux,
@@ -125,10 +129,36 @@ impl Terminal for Detected {
         self.get().ensure_running()
     }
     fn read_open_state(&self) -> anyhow::Result<OpenState> {
-        self.get().read_open_state()
+        self.read_open_state_at(&[])
     }
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[crate::ports::LaunchTab]) -> anyhow::Result<String> {
-        self.get().create_workspace(name, cwd, tabs)
+    fn read_open_state_at(&self, sockets: &[String]) -> anyhow::Result<OpenState> {
+        self.get().read_open_state_at(sockets).map_err(|e| {
+            // On macOS a tmux server on a socket of its own doesn't pick tmux by itself.
+            let guessed = self.asked.is_none() && self.kind() == TerminalKind::Cmux && !self.inside.cmux;
+            match guessed && !ANY_SERVER && self.tmux.has_sessions(true) {
+                true => crate::error::failure(
+                    crate::error::exit_of(&e),
+                    format!("{e:#}; tmux runs too: `--terminal tmux` uses it"),
+                ),
+                false => e,
+            }
+        })
+    }
+    fn real_socket(&self, socket: &str) -> String {
+        self.get().real_socket(socket)
+    }
+    fn reopen_on(&self, socket: &str) -> crate::ports::Reopen {
+        self.get().reopen_on(socket)
+    }
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        was: Option<&str>,
+        tabs: &[crate::ports::LaunchTab],
+    ) -> anyhow::Result<String> {
+        self.get().create_workspace(name, cwd, tmux_socket, was, tabs)
     }
     fn add_tab(&self, workspace_ref: &str, tab: &crate::ports::LaunchTab) -> anyhow::Result<()> {
         self.get().add_tab(workspace_ref, tab)
@@ -200,7 +230,26 @@ pub fn load_normalized(
 /// the terminal's other record of it when that one is valid. A terminal that only reports a tab's
 /// processes (tmux) has its agents found in them (`domain::running`).
 pub fn read_open(terminal: &dyn Terminal, agents: &Agents) -> anyhow::Result<OpenState> {
-    let mut open = terminal.read_open_state()?;
+    read_open_with(terminal, agents, &[])
+}
+
+/// Gives `saved` workspaces their tmux sockets' paths as they are now, which is how open ones have
+/// them: a folder may have become a link since.
+pub fn real_sockets(terminal: &dyn Terminal, saved: &mut [crate::domain::model::Workspace]) {
+    for socket in saved.iter_mut().filter_map(|w| w.tmux_socket.as_mut()) {
+        *socket = terminal.real_socket(socket);
+    }
+}
+
+/// `read_open`, for comparing with `saved`: their tmux servers are asked even when the search for
+/// servers doesn't find them.
+pub fn read_open_with(
+    terminal: &dyn Terminal,
+    agents: &Agents,
+    saved: &[crate::domain::model::Workspace],
+) -> anyhow::Result<OpenState> {
+    let sockets: std::collections::BTreeSet<String> = saved.iter().filter_map(|w| w.tmux_socket.clone()).collect();
+    let mut open = terminal.read_open_state_at(&Vec::from_iter(sockets))?;
     crate::domain::running::identify(&mut open, agents, std::time::SystemTime::now());
     let mut warnings = vec![];
     for w in open.workspaces.iter_mut() {

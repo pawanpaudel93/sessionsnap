@@ -11,7 +11,12 @@ use crate::adapters::agents::{Agents, registry};
 use crate::adapters::store::Store;
 use crate::app::Ctx;
 use crate::domain::model::Tab;
-use crate::ports::{AgentRef, LaunchTab, OpenState, OpenTab, OpenWorkspace, SessionHistory, SessionInfo, Terminal};
+use crate::ports::{
+    AgentRef, LaunchTab, OpenState, OpenTab, OpenWorkspace, Reopen, SessionHistory, SessionInfo, Terminal,
+};
+
+/// The socket of the default tmux server.
+pub const DEFAULT_SOCKET: &str = "/tmp/tmux-501/default";
 
 pub const A: &str = "11111111-1111-4111-8111-111111111111";
 pub const B: &str = "22222222-2222-4222-8222-222222222222";
@@ -154,6 +159,9 @@ pub fn open_ws(id: &str, name: &str, cwd: &str, tabs: &[(&str, &str, Option<&str
         cwd: cwd.to_string(),
         git_branch: None,
         pinned: false,
+        tmux_socket: None,
+        tmux_name: None,
+        was: None,
         tabs: tabs
             .iter()
             .enumerate()
@@ -178,6 +186,8 @@ pub struct FakeTerminal {
     pub log: Rc<RefCell<Vec<String>>>,
     /// Every tab opened, with its command.
     pub launched: Rc<RefCell<Vec<LaunchTab>>>,
+    /// The saved tmux sockets each read was told of.
+    pub asked: Rc<RefCell<Vec<Vec<String>>>>,
     pub running: Rc<Cell<bool>>,
     /// The terminal it stands for: "cmux" by default.
     pub name: Rc<Cell<&'static str>>,
@@ -189,6 +199,7 @@ impl Default for FakeTerminal {
             state: Rc::new(RefCell::new(OpenState { live: true, ..Default::default() })),
             log: Default::default(),
             launched: Default::default(),
+            asked: Default::default(),
             running: Rc::new(Cell::new(true)),
             name: Rc::new(Cell::new("cmux")),
         }
@@ -276,12 +287,42 @@ impl Terminal for FakeTerminal {
         Ok(self.state.borrow().clone())
     }
 
-    fn create_workspace(&self, name: &str, cwd: &str, tabs: &[LaunchTab]) -> anyhow::Result<String> {
+    fn read_open_state_at(&self, sockets: &[String]) -> anyhow::Result<OpenState> {
+        self.asked.borrow_mut().push(sockets.to_vec());
+        self.read_open_state()
+    }
+
+    /// As tmux: `/link` is a link to `/run` now.
+    fn real_socket(&self, socket: &str) -> String {
+        if self.name.get() == "tmux" { socket.replace("/link/", "/run/") } else { socket.into() }
+    }
+
+    /// As tmux: a server in `/tmp/gone` can't be used.
+    fn reopen_on(&self, socket: &str) -> Reopen {
+        match self.kind() {
+            crate::domain::terminal::TerminalKind::Cmux => Reopen::Anywhere,
+            _ if socket.starts_with("/tmp/gone/") => {
+                Reopen::Moved { default: DEFAULT_SOCKET.into(), why: "its folder is gone".into() }
+            }
+            _ => Reopen::On(socket.into()),
+        }
+    }
+
+    fn create_workspace(
+        &self,
+        name: &str,
+        cwd: &str,
+        tmux_socket: Option<&str>,
+        was: Option<&str>,
+        tabs: &[LaunchTab],
+    ) -> anyhow::Result<String> {
         self.log.borrow_mut().push(format!("create {name} {}", tabs.len()));
         self.launched.borrow_mut().extend(tabs.iter().cloned());
         let mut state = self.state.borrow_mut();
         let id = format!("NEW{}", state.workspaces.len());
         let mut ws = open_ws(&id, name, cwd, &[]);
+        ws.tmux_socket = tmux_socket.map(str::to_string);
+        ws.was = was.map(str::to_string);
         ws.tabs = tabs.iter().map(open_tab).collect();
         state.workspaces.push(ws);
         Ok(format!("workspace:{id}"))

@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::Ctx;
 use crate::adapters::store::lock::Lock;
-use crate::domain::capture::{capture, carry_over, merge};
+use crate::domain::capture::{capture, carry_over, follow, keep_unread, keep_unseen, merge};
 use crate::domain::diff::{self, Change};
 use crate::domain::edit;
 use crate::domain::model::{Source, Version, Workspace, map_folders, parse_ref, validate_name, validate_new_name};
@@ -15,7 +15,8 @@ use crate::error::{Exit, failure};
 #[derive(Debug)]
 pub enum Commit {
     /// Nothing changed since `version` of `snapshot`; nothing was written.
-    Unchanged { snapshot: String, version: u32 },
+    /// `warnings`: what could not be read, so what may have changed unseen.
+    Unchanged { snapshot: String, version: u32, warnings: Vec<String> },
     /// A new version, the changes from the previous one, and problems worth showing.
     Saved { version: Box<Version>, changes: Vec<Change>, warnings: Vec<String> },
 }
@@ -53,8 +54,13 @@ pub fn import(
 ) -> Result<Commit> {
     let mut workspaces = imported.workspaces;
     map_folders(&mut workspaces, maps);
-    // Another machine's cmux IDs would match unrelated workspaces here.
-    workspaces.iter_mut().for_each(|w| w.cmux_workspace_id = None);
+    // Another machine's cmux IDs would match unrelated workspaces here, and its tmux sockets name
+    // servers that are not here.
+    for w in &mut workspaces {
+        w.cmux_workspace_id = None;
+        w.tmux_socket = None;
+        w.tmux_name = None;
+    }
     let from = format!("{}@{}", imported.snapshot, imported.version);
     let lock = ctx.store.lock(name)?;
     refuse_scheduled(ctx, name)?;
@@ -64,7 +70,7 @@ pub fn import(
     }
     let latest = if new { None } else { ctx.store.versions(name)?.last().copied() };
     let (previous, unreadable) = if new { (None, None) } else { newest_readable(ctx, name)? };
-    let base = Base { lock: &lock, latest, previous: previous.as_ref() };
+    let base = Base { lock: &lock, latest, previous: previous.as_ref(), on_server: None };
     let message = message.or_else(|| new.then(|| format!("imported {from}")));
     let source = Source { kind: "import".into(), from: Some(from), ..Default::default() };
     let force = unreadable.is_some();
@@ -98,6 +104,8 @@ fn save_as(
     let latest = if new { None } else { ctx.store.versions(name)?.last().copied() };
     let (previous, unreadable) = if new { (None, None) } else { newest_readable(ctx, name)? };
     let mut live = None;
+    let mut not_read = vec![];
+    let mut on_server = None;
     let mut read_at = String::new();
     let (workspaces, source, notes) = match from {
         Some(from) => {
@@ -112,7 +120,11 @@ fn save_as(
         }
         None => {
             read_at = super::known::now();
-            let open = super::read_open(ctx.terminal.as_ref(), &ctx.agents)?;
+            let mut before = previous.as_ref().map(|p| p.workspaces.clone());
+            super::real_sockets(ctx.terminal.as_ref(), before.as_deref_mut().unwrap_or_default());
+            let known = before.as_deref().unwrap_or_default();
+            let open = super::read_open_with(ctx.terminal.as_ref(), &ctx.agents, known)?;
+            on_server = open.servers.current.clone();
             let terminal = ctx.terminal.name();
             // Not running and nothing saved by it (tmux keeps no state): nothing to snapshot.
             // Not live: either the terminal isn't running (a save would be stale), or it runs but
@@ -120,12 +132,28 @@ fn save_as(
             // what it wrote moments ago is the state to save.
             let running = !open.live && ctx.terminal.is_running();
             if !open.live && (open.workspaces.is_empty() || (scheduled && !running)) {
-                return Err(failure(Exit::NothingToDo, format!("{terminal} is not running")));
+                // A server that runs but can't be read is worth more than "not running".
+                let why = match open.warnings.first() {
+                    Some(w) if open.workspaces.is_empty() => {
+                        format!("no {terminal} session can be read: {}", w.message)
+                    }
+                    _ => format!("{terminal} is not running"),
+                };
+                return Err(failure(Exit::NothingToDo, why));
             }
+            let current = open.servers.current.clone();
+            // After a reboot another tmux server may be up first: without the default one's sessions,
+            // an automatic version would hide what there is to bring back.
+            let down = scheduled && current.is_some() && !open.servers.current_runs;
+            let waits = |w: &Workspace| {
+                down && (w.tmux_socket.is_none() || w.tmux_socket == current) && !open.servers.failed(w)
+            };
             if scheduled && open.workspaces.is_empty() {
                 return Err(failure(Exit::NothingToDo, format!("{terminal} shows no workspaces")));
             }
-            let (captured, mut notes) = capture(&open, &ctx.agents, only)?;
+            not_read = open.not_read();
+            let (captured, mut notes) = capture(&open, &ctx.agents, only).map_err(|e| open.unread_too(e))?;
+            follow(before.as_deref_mut().unwrap_or_default(), &open, &captured);
             // Notes about what is open, minus those about workspaces this save leaves alone.
             let saved = |ws: &str| only.is_empty() || captured.iter().any(|w| w.name.eq_ignore_ascii_case(ws));
             let open_notes = open.warnings.iter().filter(|w| w.workspace.as_deref().is_none_or(saved));
@@ -143,9 +171,30 @@ fn save_as(
                 notes.insert(0, stale);
             }
             live = Some(crate::domain::capture::seen(&open, &ctx.agents, &captured));
-            let workspaces = match &previous {
-                Some(p) if !only.is_empty() => merge(&p.workspaces, carry_over(&p.workspaces, captured)),
-                Some(p) => carry_over(&p.workspaces, captured),
+            let unseen = |names: Vec<String>| {
+                names.into_iter().map(|w| format!("{w}: its agents can't be seen, so they stay as they were"))
+            };
+            let workspaces = match &before {
+                Some(p) if !only.is_empty() => {
+                    let mut captured = carry_over(p, captured, current.as_deref());
+                    notes.extend(unseen(keep_unseen(p, &mut captured, &open.servers)));
+                    merge(p, captured, current.as_deref())
+                }
+                Some(p) => {
+                    let mut captured = carry_over(p, captured, current.as_deref());
+                    notes.extend(unseen(keep_unseen(p, &mut captured, &open.servers)));
+                    let (all, kept, replaced) = keep_unread(p, captured, &open.servers, &waits);
+                    let waiting: Vec<&str> = p.iter().filter(|w| waits(w)).map(|w| w.name.as_str()).collect();
+                    let kept = kept.iter().map(|w| {
+                        let why = if waiting.contains(&w.as_str()) { "isn't running" } else { "can't be read" };
+                        format!("{w}: its tmux server {why}, so it stays as it was")
+                    });
+                    notes.extend(kept);
+                    notes.extend(replaced.iter().map(|w| {
+                        format!("{w}: a new session has its name, so it is saved instead; the old one may still run on the server that can't be read")
+                    }));
+                    all
+                }
                 None => captured,
             };
             let kind = if scheduled { super::schedule::SCHEDULED } else { "live" };
@@ -161,7 +210,7 @@ fn save_as(
     // A broken latest version is never "unchanged": the save writes one that can be read.
     let force = unreadable.is_some();
     let notes = unreadable.into_iter().chain(notes).collect();
-    let base = Base { lock: &lock, latest, previous: previous.as_ref() };
+    let base = Base { lock: &lock, latest, previous: previous.as_ref(), on_server: on_server.as_deref() };
     // Only what was just read from cmux is a launch seen now: never the workspaces kept from the
     // previous version, nor a copy. The record is marked before the version is written.
     let mark = if live.is_some() { Some(super::known::begin(&ctx.store, &read_at)?) } else { None };
@@ -172,6 +221,9 @@ fn save_as(
             return Err(e);
         }
     };
+    if let Commit::Unchanged { warnings, .. } = &mut result {
+        *warnings = not_read;
+    }
     if let (Some(captured), Some(mark)) = (live, &mark)
         && let Err(e) = super::known::record_live(&ctx.store, &ctx.agents, &captured, &read_at, mark)
         && let Commit::Saved { warnings, .. } = &mut result
@@ -187,6 +239,8 @@ pub struct Base<'a> {
     pub lock: &'a Lock,
     pub latest: Option<u32>,
     pub previous: Option<&'a Version>,
+    /// The tmux server plain `tmux` uses, when what is written was just read from tmux.
+    pub on_server: Option<&'a str>,
 }
 
 /// True when saving to `name` starts a new snapshot: it has no version yet (an empty folder left
@@ -235,9 +289,10 @@ pub fn commit(
     }
     if let Some(p) = previous
         && !force
-        && p.workspaces == workspaces
+        && (p.workspaces == workspaces
+            || base.on_server.is_some_and(|s| crate::domain::model::only_adds_servers(&p.workspaces, &workspaces, s)))
     {
-        return Ok(Commit::Unchanged { snapshot: p.snapshot.clone(), version: p.version });
+        return Ok(Commit::Unchanged { snapshot: p.snapshot.clone(), version: p.version, warnings: vec![] });
     }
     let changes = diff::diff(previous.map(|p| p.workspaces.as_slice()).unwrap_or(&[]), &workspaces);
     // A version is written only when something differs; with no tab added, removed, moved or

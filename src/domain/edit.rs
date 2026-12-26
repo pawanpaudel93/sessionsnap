@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::agents::{Resume, find_session, flags_problem, problem, resume_status};
 use crate::domain::capture;
 use crate::domain::known::{KnownSessions, Launch, UNKNOWN_FLAGS};
-use crate::domain::model::{SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref};
+use crate::domain::model::{
+    SessionRef, Tab, Workspace, canonical_id, find_by_name, has_control, parse_ref, unique_name,
+};
 use crate::error::{Exit, failure};
 use crate::ports::{AgentCatalog, OpenState, Snapshots};
 
@@ -32,6 +34,10 @@ pub enum Op {
     },
     WsAddLive {
         ws: String,
+        /// The one meant (its `id` in `open --json`): with several tmux servers, a name can be
+        /// another session's by the time the edit is saved.
+        #[serde(default)]
+        id: Option<String>,
     },
     WsFrom {
         from: String,
@@ -169,6 +175,8 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
                 return Err(failure(Exit::Refused, format!("the snapshot already has a workspace named '{to}'")));
             }
             ws[i].name = to.to_string();
+            // The name asked for is the session's too, not only this snapshot's.
+            ws[i].tmux_name = None;
         }
         Op::WsColor { ws: w, color } => {
             let i = find_ws(ws, w)?;
@@ -184,12 +192,38 @@ fn apply(ws: &mut Vec<Workspace>, op: &Op, ctx: &EditCtx) -> Result<Vec<String>>
             let i = find_ws(ws, w)?;
             ws.remove(i);
         }
-        Op::WsAddLive { ws: w } => {
+        Op::WsAddLive { ws: w, id } => {
             let open = ctx
                 .open
                 .ok_or_else(|| failure(Exit::TerminalUnreachable, "adding an open workspace needs cmux's state"))?;
-            let (mut captured, notes) = capture::capture(open, ctx.agents, std::slice::from_ref(w))?;
-            add_workspace(ws, captured.remove(0))?;
+            let (mut captured, mut notes) = match id {
+                None => capture::capture(open, ctx.agents, std::slice::from_ref(w)),
+                Some(id) => {
+                    let mut picked = open.clone();
+                    picked.workspaces.retain(|o| &o.id == id);
+                    if picked.workspaces.is_empty() {
+                        let gone = format!("'{w}' is not open any more: it was closed since it was chosen");
+                        Err(failure(Exit::NotFound, gone))
+                    } else {
+                        capture::capture(&picked, ctx.agents, &[])
+                    }
+                }
+            }
+            .map_err(|e| open.unread_too(e))?;
+            capture::follow(ws, open, &captured);
+            let mut new = captured.remove(0);
+            notes.extend(open.not_read());
+            // tmux: a session is told by its server too, and numbered beside a namesake.
+            if let Some(current) = open.servers.current.as_deref() {
+                if let Some(i) = capture::same(ws, &new, Some(current)) {
+                    new.name = ws[i].name.clone();
+                } else {
+                    let mut used = ws.iter().map(|w| w.name.clone()).collect();
+                    let name = unique_name(new.session_name(), &mut used);
+                    capture::name_as(&mut new, name);
+                }
+            }
+            add_workspace(ws, new)?;
             return Ok(notes);
         }
         Op::WsFrom { from, ws: w } => {
@@ -399,6 +433,8 @@ mod tests {
                 cwd: "/w/a".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![
                     agent_tab("claude", "one", "/w/a", A),
@@ -412,6 +448,8 @@ mod tests {
                 cwd: "/w/b".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![agent_tab("claude", "two", "/w/b", B)],
             },
@@ -620,11 +658,14 @@ mod tests {
                 cwd: "/w/c".into(),
                 git_branch: None,
                 pinned: false,
+                tmux_socket: None,
+                tmux_name: None,
                 cmux_workspace_id: None,
                 tabs: vec![],
             }],
         });
         let open = OpenState {
+            servers: Default::default(),
             warnings: vec![],
             live: true,
             state_version: Some(1),
@@ -633,13 +674,31 @@ mod tests {
         let ctx = EditCtx { agents: &history, snapshots: &snapshots, open: Some(&open), known: Default::default() };
         apply_ops(
             &mut ws,
-            &[Op::WsFrom { from: "other@1".into(), ws: "gamma".into() }, Op::WsAddLive { ws: "Delta".into() }],
+            &[
+                Op::WsFrom { from: "other@1".into(), ws: "gamma".into() },
+                Op::WsAddLive { ws: "Delta".into(), id: None },
+            ],
             &ctx,
         )
         .unwrap();
         assert_eq!(ws.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta", "Gamma", "Delta"]);
-        let err = apply_ops(&mut ws, &[Op::WsAddLive { ws: "Delta".into() }], &ctx).unwrap_err();
+        let err = apply_ops(&mut ws, &[Op::WsAddLive { ws: "Delta".into(), id: None }], &ctx).unwrap_err();
         assert_eq!(exit_of(&err), Exit::Refused);
+    }
+
+    /// cmux lets two workspaces have one name, and tmux tells `É` and `é` apart: the ID says which.
+    #[test]
+    fn an_open_workspace_is_added_by_its_id_not_its_name() {
+        let (snapshots, history, _) = setup();
+        let named = |id: &str, name: &str, cwd: &str| open_ws(id, name, cwd, &[("zsh", cwd, None)]);
+        let open = OpenState {
+            workspaces: vec![named("W1", "api", "/w/one"), named("W2", "API", "/w/two")],
+            ..Default::default()
+        };
+        let ctx = EditCtx { agents: &history, snapshots: &snapshots, open: Some(&open), known: Default::default() };
+        let mut ws = vec![];
+        apply_ops(&mut ws, &[Op::WsAddLive { ws: "API".into(), id: Some("W2".into()) }], &ctx).unwrap();
+        assert_eq!((ws[0].name.as_str(), ws[0].cwd.as_str()), ("API", "/w/two"));
     }
 
     #[test]
